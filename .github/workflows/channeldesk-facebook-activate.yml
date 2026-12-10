@@ -1,0 +1,79 @@
+name: Activate isolated ChannelDesk Facebook login worker
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/channeldesk-facebook-activate.yml']
+  pull_request:
+    paths: ['.github/workflows/channeldesk-facebook-activate.yml']
+permissions:
+  contents: read
+concurrency:
+  group: channeldesk-oracle-browser
+  cancel-in-progress: false
+jobs:
+  activate:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify live authentication and activate only private Facebook setup worker
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY="$(mktemp)"
+          KNOWN="$(mktemp)"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          test -n "$SSH_PRIVATE_KEY"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$KEY"
+          unset SSH_PRIVATE_KEY
+          ssh-keygen -y -P '' -f "$KEY" >/dev/null
+          ssh -i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN" -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 ubuntu@145.241.230.145 'sudo -n bash -se' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname)" = vorlen
+          test "$(systemctl is-active channeldesk-browser.service)" = active
+          test "$(systemctl is-active channeldesk-browser-relay.service)" = active
+          test "$(git hash-object /opt/channeldesk-facebook-setup/facebook_setup_worker.py)" = 631751f388e441f7325aee7478226b46635cf152
+          test "$(git hash-object /etc/systemd/system/channeldesk-facebook-setup.service)" = 6fc6f4d49db56384f92d6b3f10fa5d4a8be75b73
+          for p in /etc/channeldesk-facebook-setup/{token,private.pem,vault.key}; do
+            test "$(stat -c '%U:%G:%a' "$p")" = root:root:600
+          done
+          test "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge 563200
+          python3 - <<'PY'
+          import pathlib,urllib.request,urllib.error,re
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args):return None
+          token=pathlib.Path('/etc/channeldesk-facebook-setup/token').read_text(encoding='ascii')
+          assert re.fullmatch(r'[A-Za-z0-9_-]{43}',token)
+          opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+          def status(t):
+              req=urllib.request.Request('https://channel-desk-61xl.vercel.app/api/facebook-setup/host',data=b'{}',headers={'Authorization':'Bearer '+t,'Content-Type':'application/json'},method='POST')
+              try:
+                  with opener.open(req,timeout=15) as response:return response.status
+              except urllib.error.HTTPError as e:return e.code
+          bad=('A' if token[0]!='A' else 'B')+token[1:]
+          assert status(bad)==401,'Wrong token not rejected'
+          assert status(token)==400,'Live verifier not configured'
+          print('PRIVATE_LOGIN_LIVE_AUTHENTICATION_PASS')
+          PY
+          rollback() {
+            rc=$?
+            if [ "$rc" -ne 0 ]; then systemctl disable --now channeldesk-facebook-setup.service || true; fi
+          }
+          trap rollback EXIT
+          started="$(date --iso-8601=seconds)"
+          systemctl start channeldesk-facebook-setup.service
+          sleep 20
+          systemctl is-active --quiet channeldesk-facebook-setup.service
+          if journalctl -u channeldesk-facebook-setup.service --since "$started" --no-pager | grep -q 'transport unavailable'; then
+            echo 'Private login worker initial transport failed'
+            exit 1
+          fi
+          systemctl enable channeldesk-facebook-setup.service
+          systemctl is-enabled channeldesk-facebook-setup.service
+          systemctl is-active --quiet channeldesk-browser-relay.service
+          trap - EXIT
+          echo FACEBOOK_SETUP_WORKER_ACTIVE
+          REMOTE
