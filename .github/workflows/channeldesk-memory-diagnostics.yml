@@ -1,0 +1,49 @@
+name: ChannelDesk Oracle capacity diagnostics
+on:
+  push:
+    branches: [ops/channeldesk-memory-diagnostics]
+    paths: ['.github/workflows/channeldesk-memory-diagnostics.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Read memory and service state over existing SSH route
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY="$(mktemp)"
+          trap 'rm -f "$KEY"' EXIT
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$KEY"
+          unset SSH_PRIVATE_KEY
+          ssh -i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=20 ubuntu@145.241.230.145 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname)" = vorlen
+          free -m
+          echo "=== LARGEST PROCESSES (names only) ==="
+          ps -eo pid,comm,rss --sort=-rss | head -25
+          echo "=== SERVICE MEMORY ==="
+          for unit in vorlen-worker.service vorlen-session.service vorlen-browser.service snap.cups.cups-browsed.service snap.cups.cupsd.service fwupd.service ModemManager.service; do
+            echo "$unit"
+            systemctl show "$unit" -p ActiveState -p SubState -p MemoryCurrent -p TasksCurrent -p UnitFileState -p TriggeredBy
+          done
+          echo "=== PRINT QUEUE ==="
+          if command -v lpstat >/dev/null; then lpstat -o || true; else echo "lpstat unavailable"; fi
+          REMOTE
+      - name: Check queue counts read-only
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.VORLEN_CONNECT_SUPABASE_ACCESS_TOKEN }}
+        run: |
+          node --input-type=module <<'NODE'
+          const query="select 'worker' as queue,state,count(*)::int as count from public.vc_worker_jobs where state in ('pending','leased') group by state union all select 'session',state,count(*)::int from public.vc_session_jobs where state in ('pending','leased','draft') group by state";
+          const response=await fetch('https://api.supabase.com/v1/projects/oulypjxpbrlxbjrxzryf/database/query',{method:'POST',headers:{Authorization:'Bearer '+process.env.SUPABASE_ACCESS_TOKEN,'Content-Type':'application/json'},body:JSON.stringify({query,read_only:true})});
+          if(!response.ok)throw Error('Read-only queue check failed: '+response.status);
+          const data=await response.json();const rows=Array.isArray(data)?data:data?.result;
+          if(!Array.isArray(rows))throw Error('Unrecognised queue response');
+          console.log('Queue counts: '+JSON.stringify(rows));
+          NODE
