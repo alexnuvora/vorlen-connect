@@ -1,0 +1,56 @@
+name: ChannelDesk Oracle relay preflight
+on:
+  push:
+    branches: [ops/channeldesk-relay-preflight-4dd753e]
+    paths: ['.github/workflows/channeldesk-relay-preflight.yml']
+permissions:
+  contents: read
+concurrency:
+  group: channeldesk-oracle-browser
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Verify existing ChannelDesk host and browser without changing services
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY="$(mktemp)"
+          KNOWN="$(mktemp)"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          test -n "$SSH_PRIVATE_KEY"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$KEY"
+          unset SSH_PRIVATE_KEY
+          ssh-keygen -y -P '' -f "$KEY" >/dev/null
+          ssh -i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN" -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 ubuntu@145.241.230.145 'bash -se' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname)" = vorlen
+          echo CHANNELDESK_HOST_VERIFIED
+          awk '/^MemAvailable:/ {printf "AVAILABLE_MIB=%d\n",$2/1024}' /proc/meminfo
+          available="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+          if [ "$available" -ge 609280 ]; then echo RELAY_MEMORY_PREFLIGHT_PASS; else echo RELAY_MEMORY_PREFLIGHT_LOW; fi
+          for name in channeldesk-browser.service channeldesk-browser-relay.service vorlen-session.service; do
+            printf '%s active=%s enabled=%s\n' "$name" "$(systemctl is-active "$name" || true)" "$(systemctl is-enabled "$name" || true)"
+          done
+          for path in /opt/channeldesk-browser/worker.py /opt/channeldesk-browser/client.py /etc/systemd/system/channeldesk-browser.service; do
+            sudo -n test -f "$path"
+            printf '%s ' "$path"
+            sudo -n git hash-object "$path"
+          done
+          if sudo -n test -S /run/channeldesk-browser/public.sock; then echo PUBLIC_SOCKET_PRESENT; else echo PUBLIC_SOCKET_ABSENT; fi
+          if sudo -n test -f /etc/channeldesk-browser/relay-token; then echo RELAY_CREDENTIAL_FILE_PRESENT; else echo RELAY_CREDENTIAL_FILE_ABSENT; fi
+          test "$(systemctl is-active channeldesk-browser.service)" = active
+          run_client() {
+            sudo -n -u channeldesk-browser /opt/vorlen-session-venv/bin/python /opt/channeldesk-browser/client.py "$@"
+          }
+          run_client health | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["ok"] and x["chromiumExecutablePresent"]; print("BROWSER_HEALTH_PASS")'
+          for viewport in desktop mobile; do
+            run_client inspect --viewport "$viewport" | python3 -c 'import json,sys; x=json.load(sys.stdin); expected=1440 if sys.argv[1]=="desktop" else 390; assert x["ok"] and x["viewport"]["width"]==expected and x["httpStatus"]==200 and not x["horizontalOverflow"]; print(json.dumps({k:x[k] for k in ("ok","httpStatus","path","title","viewport","horizontalOverflow")}))' "$viewport"
+          done
+          echo ORACLE_LOCAL_INSPECTIONS_PASS
+          REMOTE
