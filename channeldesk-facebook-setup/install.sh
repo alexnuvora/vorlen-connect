@@ -56,7 +56,7 @@ done
 ! runuser -u channeldesk-facebook-setup -- test -r /var/lib/channeldesk-browser
 systemctl daemon-reload
 # Test the exact isolated UID and sandbox with a blank synthetic page; no Facebook login.
-systemd-run --quiet --wait --pipe --collect --uid=channeldesk-facebook-setup --property=NoNewPrivileges=yes --property=MemoryMax=450M --property=ProtectSystem=strict --property=ProtectHome=true --property=PrivateTmp=true --property=RuntimeMaxSec=45s --property=IPAddressDeny="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10 127.0.0.0/8 ::1/128" --property=IPAddressAllow=127.0.0.53/32 --setenv=HOME=/var/lib/channeldesk-facebook-setup --setenv=PLAYWRIGHT_BROWSERS_PATH=/opt/vorlen-session-browsers /opt/vorlen-session-venv/bin/python - <<'PY'
+systemd-run --quiet --wait --pipe --collect --uid=channeldesk-facebook-setup --property=NoNewPrivileges=yes --property=MemoryMax=450M --property=ProtectSystem=strict --property=StateDirectory=channeldesk-facebook-setup --property=StateDirectoryMode=0700 --property=ProtectHome=true --property=PrivateTmp=true --property=RuntimeMaxSec=45s --property=IPAddressDeny="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10 127.0.0.0/8 ::1/128" --property=IPAddressAllow=127.0.0.53/32 --setenv=HOME=/var/lib/channeldesk-facebook-setup --setenv=PLAYWRIGHT_BROWSERS_PATH=/opt/vorlen-session-browsers /opt/vorlen-session-venv/bin/python - <<'PY'
 from playwright.sync_api import sync_playwright
 with sync_playwright() as p:
  b=p.chromium.launch(channel='chromium',headless=True,chromium_sandbox=True,args=['--disable-dev-shm-usage'],timeout=20000)
