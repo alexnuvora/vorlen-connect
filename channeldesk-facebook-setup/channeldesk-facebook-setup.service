@@ -1,0 +1,38 @@
+[Unit]
+Description=ChannelDesk human-controlled private Facebook browser setup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=channeldesk-facebook-setup
+Group=channeldesk-facebook-setup
+StateDirectory=channeldesk-facebook-setup
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/channeldesk-facebook-setup
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/vorlen-session-browsers
+LoadCredential=setup-token:/etc/channeldesk-facebook-setup/token
+LoadCredential=setup-private-key:/etc/channeldesk-facebook-setup/private.pem
+LoadCredential=setup-vault-key:/etc/channeldesk-facebook-setup/vault.key
+ExecStart=/opt/vorlen-session-venv/bin/python /opt/channeldesk-facebook-setup/facebook_setup_worker.py
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+InaccessiblePaths=-/var/lib/channeldesk-browser -/var/lib/vorlen-session -/etc/channeldesk-browser
+PrivateTmp=true
+UMask=0077
+MemoryHigh=320M
+MemoryMax=450M
+CPUQuota=70%
+TasksMax=128
+TimeoutStopSec=15
+KillMode=control-group
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10
+IPAddressDeny=127.0.0.0/8 ::1/128
+IPAddressAllow=127.0.0.53/32
+
+[Install]
+WantedBy=multi-user.target
