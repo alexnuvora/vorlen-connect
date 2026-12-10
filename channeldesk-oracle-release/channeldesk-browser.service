@@ -1,0 +1,37 @@
+[Unit]
+Description=ChannelDesk private browser inspection worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=channeldesk-browser
+Group=channeldesk-browser
+RuntimeDirectory=channeldesk-browser
+RuntimeDirectoryMode=0700
+StateDirectory=channeldesk-browser
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/channeldesk-browser
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/vorlen-session-browsers
+ExecStart=/opt/vorlen-session-venv/bin/python /opt/channeldesk-browser/worker.py
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+UMask=0077
+MemoryHigh=320M
+MemoryMax=450M
+CPUQuota=70%
+TasksMax=128
+TimeoutStopSec=15
+KillMode=control-group
+# Browser network isolation: block metadata and private-address destinations.
+# Local DNS resolution may require the host's resolver on 127.0.0.53.
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10
+IPAddressDeny=127.0.0.0/8 ::1/128
+IPAddressAllow=127.0.0.53/32
+
+[Install]
+WantedBy=multi-user.target

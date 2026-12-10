@@ -1,0 +1,123 @@
+name: Deploy isolated ChannelDesk Oracle browser
+on:
+  pull_request:
+    paths:
+      - 'channeldesk-oracle-release/**'
+      - '.github/workflows/channeldesk-oracle-browser.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'channeldesk-oracle-release/**'
+      - '.github/workflows/channeldesk-oracle-browser.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: channeldesk-oracle-browser
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact reviewed ChannelDesk release
+        working-directory: channeldesk-oracle-release
+        run: |
+          set -euo pipefail
+          test "$(git hash-object worker.py)" = b18076d0a56c42424ebb2ed2f82006aaee1f8c35
+          test "$(git hash-object client.py)" = bf2fbaa35e05c6fc6119bd41bac28b6bbcfaeb87
+          test "$(git hash-object test_worker.py)" = 0fbad01b708065ea4707af448af3e67c5a248f0c
+          test "$(git hash-object channeldesk-browser.service)" = c16aa3ea6a78e6c0e279b4dc5305328a2972ab81
+          python3 -m unittest discover -p 'test_*.py'
+          python3 -m py_compile worker.py client.py
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Inspect host, install isolated worker and run browser smoke tests
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY="$(mktemp)"
+          KNOWN="$(mktemp)"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          test -n "$SSH_PRIVATE_KEY"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$KEY"
+          unset SSH_PRIVATE_KEY
+          ssh-keygen -y -P '' -f "$KEY" >/dev/null
+          HOST=ubuntu@145.241.230.145
+          # Same established SSH route as the existing host-inspection workflow.
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN" -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=2)
+          ssh "${SSH_OPTS[@]}" "$HOST" 'bash -se' <<'PREFLIGHT'
+          set -euo pipefail
+          test "$(hostname)" = vorlen
+          test -x /opt/vorlen-session-venv/bin/python
+          test -d /opt/vorlen-session-browsers
+          free -m
+          available="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+          if [ "$available" -lt 563200 ]; then
+            echo "Insufficient available RAM for 450 MiB browser plus 100 MiB host reserve; no changes made."
+            exit 1
+          fi
+          if getent passwd channeldesk-browser >/dev/null || [ -e /opt/channeldesk-browser ] || [ -e /etc/systemd/system/channeldesk-browser.service ]; then
+            echo "Existing installation detected; refusing to overwrite."
+            exit 1
+          fi
+          echo "HOST_PREFLIGHT_PASSED"
+          PREFLIGHT
+          STAGE="$(ssh "${SSH_OPTS[@]}" "$HOST" 'mktemp -d /tmp/channeldesk-browser.XXXXXXXX')"
+          [[ "$STAGE" =~ ^/tmp/channeldesk-browser\.[a-zA-Z0-9]+$ ]]
+          scp "${SSH_OPTS[@]}" channeldesk-oracle-release/{worker.py,client.py,channeldesk-browser.service} "$HOST:$STAGE/"
+          ssh "${SSH_OPTS[@]}" "$HOST" "bash -se -- '$STAGE'" <<'REMOTE'
+          set -euo pipefail
+          stage="$1"
+          trap 'rm -rf -- "$stage"' EXIT
+          test "$(hostname)" = vorlen
+          available="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+          test "$available" -ge 563200
+          test ! -e /opt/channeldesk-browser
+          test ! -e /etc/systemd/system/channeldesk-browser.service
+          ! getent passwd channeldesk-browser >/dev/null
+          sudo -n useradd --system --no-create-home --home-dir /var/lib/channeldesk-browser --shell /usr/sbin/nologin channeldesk-browser
+          sudo -n install -d -o root -g root -m 0755 /opt/channeldesk-browser
+          sudo -n install -o root -g root -m 0644 "$stage/worker.py" "$stage/client.py" /opt/channeldesk-browser/
+          sudo -n install -o root -g root -m 0644 "$stage/channeldesk-browser.service" /etc/systemd/system/channeldesk-browser.service
+          sudo -n systemctl daemon-reload
+          rollback() {
+            sudo -n systemctl disable --now channeldesk-browser.service >/dev/null 2>&1 || true
+            echo "Smoke checks failed; only the new worker has been stopped. Existing Vorlen services were not changed."
+          }
+          trap 'rollback; rm -rf -- "$stage"' EXIT
+          # Confirm the systemd IP filter actually blocks a local TCP connection.
+          sudo -n systemd-run --quiet --wait --pipe --collect --uid=channeldesk-browser --property=IPAddressDeny=127.0.0.0/8 --property=IPAddressAllow=127.0.0.53/32 /usr/bin/python3 -c 'import socket
+          s=socket.socket();s.settimeout(3)
+          try:
+              s.connect(("127.0.0.1",9))
+          except PermissionError:
+              print("NETWORK_FILTER_PASS")
+          else:
+              raise SystemExit("Network filter was not enforced")'
+          sudo -n systemctl start channeldesk-browser.service
+          for i in $(seq 1 10); do sudo -n test -S /run/channeldesk-browser/worker.sock && break; sleep 1; done
+          run_client() {
+            sudo -n -u channeldesk-browser /opt/vorlen-session-venv/bin/python /opt/channeldesk-browser/client.py "$@"
+          }
+          run_client health | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["ok"] and x["chromiumExecutablePresent"]; print("BROWSER_HEALTH_PASS")'
+          run_client inspect --viewport desktop | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["ok"] and x["viewport"]["width"]==1440 and x["httpStatus"]==200; print(json.dumps(x))'
+          run_client inspect --viewport mobile | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["ok"] and x["viewport"]["width"]==390 and x["httpStatus"]==200; print(json.dumps(x))'
+          sudo -n systemctl is-active channeldesk-browser.service
+          sudo -n systemctl enable channeldesk-browser.service
+          trap 'rm -rf -- "$stage"' EXIT
+          echo "CHANNELDESK_BROWSER_DEPLOYED"
+          REMOTE
