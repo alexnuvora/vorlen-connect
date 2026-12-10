@@ -70,10 +70,6 @@ jobs:
             echo "Insufficient available RAM for 450 MiB browser plus 100 MiB host reserve; no changes made."
             exit 1
           fi
-          if getent passwd channeldesk-browser >/dev/null || [ -e /opt/channeldesk-browser ] || [ -e /etc/systemd/system/channeldesk-browser.service ]; then
-            echo "Existing installation detected; refusing to overwrite."
-            exit 1
-          fi
           echo "HOST_PREFLIGHT_PASSED"
           PREFLIGHT
           STAGE="$(ssh "${SSH_OPTS[@]}" "$HOST" 'mktemp -d /tmp/channeldesk-browser.XXXXXXXX')"
@@ -86,28 +82,65 @@ jobs:
           test "$(hostname)" = vorlen
           available="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
           test "$available" -ge 563200
-          test ! -e /opt/channeldesk-browser
-          test ! -e /etc/systemd/system/channeldesk-browser.service
-          ! getent passwd channeldesk-browser >/dev/null
-          sudo -n useradd --system --no-create-home --home-dir /var/lib/channeldesk-browser --shell /usr/sbin/nologin channeldesk-browser
-          sudo -n install -d -o root -g root -m 0755 /opt/channeldesk-browser
-          sudo -n install -o root -g root -m 0644 "$stage/worker.py" "$stage/client.py" /opt/channeldesk-browser/
-          sudo -n install -o root -g root -m 0644 "$stage/channeldesk-browser.service" /etc/systemd/system/channeldesk-browser.service
+          if getent passwd channeldesk-browser >/dev/null || [ -e /opt/channeldesk-browser ] || [ -e /etc/systemd/system/channeldesk-browser.service ]; then
+            # Resume only a complete, identical, stopped installation. Never overwrite.
+            test "$(systemctl show channeldesk-browser.service -p ActiveState --value)" = inactive
+            test "$(getent passwd channeldesk-browser | cut -d: -f6-7)" = /var/lib/channeldesk-browser:/usr/sbin/nologin
+            for name in worker.py client.py; do
+              test ! -L "/opt/channeldesk-browser/$name"
+              test "$(stat -c '%U:%G:%a' "/opt/channeldesk-browser/$name")" = root:root:644
+              sudo -n cmp "$stage/$name" "/opt/channeldesk-browser/$name"
+            done
+            test ! -L /etc/systemd/system/channeldesk-browser.service
+            test "$(stat -c '%U:%G:%a' /etc/systemd/system/channeldesk-browser.service)" = root:root:644
+            sudo -n cmp "$stage/channeldesk-browser.service" /etc/systemd/system/channeldesk-browser.service
+            test "$(stat -c '%U:%G:%a' /opt/channeldesk-browser)" = root:root:755
+            test ! -L /opt/channeldesk-browser
+            echo EXISTING_INSTALLATION_VERIFIED
+          else
+            sudo -n useradd --system --no-create-home --home-dir /var/lib/channeldesk-browser --shell /usr/sbin/nologin channeldesk-browser
+            sudo -n install -d -o root -g root -m 0755 /opt/channeldesk-browser
+            sudo -n install -o root -g root -m 0644 "$stage/worker.py" "$stage/client.py" /opt/channeldesk-browser/
+            sudo -n install -o root -g root -m 0644 "$stage/channeldesk-browser.service" /etc/systemd/system/channeldesk-browser.service
+          fi
           sudo -n systemctl daemon-reload
           rollback() {
             sudo -n systemctl disable --now channeldesk-browser.service >/dev/null 2>&1 || true
             echo "Smoke checks failed; only the new worker has been stopped. Existing Vorlen services were not changed."
           }
           trap 'rollback; rm -rf -- "$stage"' EXIT
-          # Confirm the systemd IP filter actually blocks a local TCP connection.
-          sudo -n systemd-run --quiet --wait --pipe --collect --uid=channeldesk-browser --property=IPAddressDeny=127.0.0.0/8 --property=IPAddressAllow=127.0.0.53/32 /usr/bin/python3 -c 'import socket
-          s=socket.socket();s.settimeout(3)
+          # A live loopback listener proves the baseline; blocked sockets can
+          # time out under cgroup BPF instead of returning EPERM.
+          python3 - <<'PY'
+          import socket, subprocess
+          listener = socket.socket()
+          listener.bind(("127.0.0.1", 0))
+          listener.listen(8)
+          port = str(listener.getsockname()[1])
+          probe = '''import socket,sys
+          with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=3):
+              print("REACHABLE")'''
+          blocked_probe = '''import socket,sys
           try:
-              s.connect(("127.0.0.1",9))
-          except PermissionError:
+              with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=3):
+                  raise SystemExit("Unexpected connection success")
+          except (PermissionError, TimeoutError):
+              print("BLOCKED")'''
+          base = ["sudo","-n","-u","channeldesk-browser","/usr/bin/python3","-c",probe,port]
+          try:
+              subprocess.run(base,check=True,timeout=10)
+              cmd = ["sudo","-n","systemd-run","--quiet","--wait","--pipe","--collect","--uid=channeldesk-browser",
+                     "--property=IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10 127.0.0.0/8 ::1/128",
+                     "--property=IPAddressAllow=127.0.0.53/32",
+                     "/usr/bin/python3","-c",blocked_probe,port]
+              result = subprocess.run(cmd,check=True,capture_output=True,text=True,timeout=20)
+              if "BLOCKED" not in result.stdout.splitlines():
+                  raise RuntimeError("No confirmed blocked connection")
+              subprocess.run(base,check=True,timeout=10)
               print("NETWORK_FILTER_PASS")
-          else:
-              raise SystemExit("Network filter was not enforced")'
+          finally:
+              listener.close()
+          PY
           sudo -n systemctl start channeldesk-browser.service
           for i in $(seq 1 10); do sudo -n test -S /run/channeldesk-browser/worker.sock && break; sleep 1; done
           run_client() {
