@@ -8,7 +8,7 @@ Type=simple
 User=channeldesk-browser
 Group=channeldesk-browser
 RuntimeDirectory=channeldesk-browser
-RuntimeDirectoryMode=0700
+RuntimeDirectoryMode=0750
 StateDirectory=channeldesk-browser
 StateDirectoryMode=0700
 Environment=HOME=/var/lib/channeldesk-browser
@@ -19,6 +19,8 @@ RestartSec=10
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
+InaccessiblePaths=-/etc/channeldesk-browser
+ProtectProc=invisible
 PrivateTmp=true
 UMask=0077
 MemoryHigh=320M

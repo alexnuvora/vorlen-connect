@@ -1,0 +1,29 @@
+[Unit]
+Description=ChannelDesk outbound browser job relay
+After=network-online.target channeldesk-browser.service
+Requires=channeldesk-browser.service
+
+[Service]
+Type=simple
+User=channeldesk-browser-relay
+Group=channeldesk-browser-relay
+SupplementaryGroups=channeldesk-browser
+LoadCredential=relay-token:/etc/channeldesk-browser/relay-token
+ExecStart=/usr/bin/python3 /opt/channeldesk-browser/relay.py
+Restart=on-failure
+RestartSec=20
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+InaccessiblePaths=/var/lib/channeldesk-browser
+ProtectProc=invisible
+PrivateTmp=true
+UMask=0077
+MemoryMax=45M
+CPUQuota=15%
+TasksMax=16
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10 127.0.0.0/8 ::1/128
+IPAddressAllow=127.0.0.53/32
+
+[Install]
+WantedBy=multi-user.target

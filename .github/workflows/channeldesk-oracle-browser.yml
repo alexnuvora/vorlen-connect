@@ -20,29 +20,33 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - name: Verify exact reviewed ChannelDesk release
         working-directory: channeldesk-oracle-release
         run: |
           set -euo pipefail
-          test "$(git hash-object worker.py)" = b18076d0a56c42424ebb2ed2f82006aaee1f8c35
+          test "$(git hash-object worker.py)" = 3472303f6644b68bb73ebc1fe7a43601c28af04b
+          test "$(git hash-object relay.py)" = c9678082c86d0f847d6b20e805ad141dd3f18126
           test "$(git hash-object client.py)" = bf2fbaa35e05c6fc6119bd41bac28b6bbcfaeb87
-          test "$(git hash-object test_worker.py)" = 0fbad01b708065ea4707af448af3e67c5a248f0c
-          test "$(git hash-object channeldesk-browser.service)" = c16aa3ea6a78e6c0e279b4dc5305328a2972ab81
+          test "$(git hash-object test_worker.py)" = ae9163e76cdec80c1c427d5d2432daf20957a75a
+          test "$(git hash-object test_relay.py)" = b3e7d33b230dd64cd3f3dfec6915495c436ca677
+          test "$(git hash-object channeldesk-browser.service)" = 6ef292bec5f76a563252ef4682d5f9131c30d320
+          test "$(git hash-object channeldesk-browser-relay.service)" = 0083fd861d06e93a9779a3ccf7c59a0cee7f25e7
           python3 -m unittest discover -p 'test_*.py'
-          python3 -m py_compile worker.py client.py
+          python3 -m py_compile worker.py client.py relay.py
+          bash -n upgrade.sh
   deploy:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main' && github.event_name == 'push'
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Inspect host, install isolated worker and run browser smoke tests
+      - name: Upgrade only ChannelDesk worker and install relay in standby
         env:
           SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
         shell: bash
@@ -57,100 +61,13 @@ jobs:
           unset SSH_PRIVATE_KEY
           ssh-keygen -y -P '' -f "$KEY" >/dev/null
           HOST=ubuntu@145.241.230.145
-          # Same established SSH route as the existing host-inspection workflow.
           SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN" -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=2)
-          ssh "${SSH_OPTS[@]}" "$HOST" 'bash -se' <<'PREFLIGHT'
-          set -euo pipefail
-          test "$(hostname)" = vorlen
-          test -x /opt/vorlen-session-venv/bin/python
-          test -d /opt/vorlen-session-browsers
-          free -m
-          available="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
-          if [ "$available" -lt 563200 ]; then
-            echo "Insufficient available RAM for 450 MiB browser plus 100 MiB host reserve; no changes made."
-            exit 1
-          fi
-          echo "HOST_PREFLIGHT_PASSED"
-          PREFLIGHT
           STAGE="$(ssh "${SSH_OPTS[@]}" "$HOST" 'mktemp -d /tmp/channeldesk-browser.XXXXXXXX')"
-          [[ "$STAGE" =~ ^/tmp/channeldesk-browser\.[a-zA-Z0-9]+$ ]]
-          scp "${SSH_OPTS[@]}" channeldesk-oracle-release/{worker.py,client.py,channeldesk-browser.service} "$HOST:$STAGE/"
+          [[ "$STAGE" =~ ^/tmp/channeldesk-browser\.[A-Za-z0-9]+$ ]]
+          scp "${SSH_OPTS[@]}" channeldesk-oracle-release/{worker.py,relay.py,channeldesk-browser.service,channeldesk-browser-relay.service,upgrade.sh} "$HOST:$STAGE/"
           ssh "${SSH_OPTS[@]}" "$HOST" "bash -se -- '$STAGE'" <<'REMOTE'
           set -euo pipefail
           stage="$1"
           trap 'rm -rf -- "$stage"' EXIT
-          test "$(hostname)" = vorlen
-          available="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
-          test "$available" -ge 563200
-          if getent passwd channeldesk-browser >/dev/null || [ -e /opt/channeldesk-browser ] || [ -e /etc/systemd/system/channeldesk-browser.service ]; then
-            # Resume only a complete, identical, stopped installation. Never overwrite.
-            test "$(systemctl show channeldesk-browser.service -p ActiveState --value)" = inactive
-            test "$(getent passwd channeldesk-browser | cut -d: -f6-7)" = /var/lib/channeldesk-browser:/usr/sbin/nologin
-            for name in worker.py client.py; do
-              test ! -L "/opt/channeldesk-browser/$name"
-              test "$(stat -c '%U:%G:%a' "/opt/channeldesk-browser/$name")" = root:root:644
-              sudo -n cmp "$stage/$name" "/opt/channeldesk-browser/$name"
-            done
-            test ! -L /etc/systemd/system/channeldesk-browser.service
-            test "$(stat -c '%U:%G:%a' /etc/systemd/system/channeldesk-browser.service)" = root:root:644
-            sudo -n cmp "$stage/channeldesk-browser.service" /etc/systemd/system/channeldesk-browser.service
-            test "$(stat -c '%U:%G:%a' /opt/channeldesk-browser)" = root:root:755
-            test ! -L /opt/channeldesk-browser
-            echo EXISTING_INSTALLATION_VERIFIED
-          else
-            sudo -n useradd --system --no-create-home --home-dir /var/lib/channeldesk-browser --shell /usr/sbin/nologin channeldesk-browser
-            sudo -n install -d -o root -g root -m 0755 /opt/channeldesk-browser
-            sudo -n install -o root -g root -m 0644 "$stage/worker.py" "$stage/client.py" /opt/channeldesk-browser/
-            sudo -n install -o root -g root -m 0644 "$stage/channeldesk-browser.service" /etc/systemd/system/channeldesk-browser.service
-          fi
-          sudo -n systemctl daemon-reload
-          rollback() {
-            sudo -n systemctl disable --now channeldesk-browser.service >/dev/null 2>&1 || true
-            echo "Smoke checks failed; only the new worker has been stopped. Existing Vorlen services were not changed."
-          }
-          trap 'rollback; rm -rf -- "$stage"' EXIT
-          # A live loopback listener proves the baseline; blocked sockets can
-          # time out under cgroup BPF instead of returning EPERM.
-          python3 - <<'PY'
-          import socket, subprocess
-          listener = socket.socket()
-          listener.bind(("127.0.0.1", 0))
-          listener.listen(8)
-          port = str(listener.getsockname()[1])
-          probe = '''import socket,sys
-          with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=3):
-              print("REACHABLE")'''
-          blocked_probe = '''import socket,sys
-          try:
-              with socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=3):
-                  raise SystemExit("Unexpected connection success")
-          except (PermissionError, TimeoutError):
-              print("BLOCKED")'''
-          base = ["sudo","-n","-u","channeldesk-browser","/usr/bin/python3","-c",probe,port]
-          try:
-              subprocess.run(base,check=True,timeout=10)
-              cmd = ["sudo","-n","systemd-run","--quiet","--wait","--pipe","--collect","--uid=channeldesk-browser",
-                     "--property=IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10 127.0.0.0/8 ::1/128",
-                     "--property=IPAddressAllow=127.0.0.53/32",
-                     "/usr/bin/python3","-c",blocked_probe,port]
-              result = subprocess.run(cmd,check=True,capture_output=True,text=True,timeout=20)
-              if "BLOCKED" not in result.stdout.splitlines():
-                  raise RuntimeError("No confirmed blocked connection")
-              subprocess.run(base,check=True,timeout=10)
-              print("NETWORK_FILTER_PASS")
-          finally:
-              listener.close()
-          PY
-          sudo -n systemctl start channeldesk-browser.service
-          for i in $(seq 1 10); do sudo -n test -S /run/channeldesk-browser/worker.sock && break; sleep 1; done
-          run_client() {
-            sudo -n -u channeldesk-browser /opt/vorlen-session-venv/bin/python /opt/channeldesk-browser/client.py "$@"
-          }
-          run_client health | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["ok"] and x["chromiumExecutablePresent"]; print("BROWSER_HEALTH_PASS")'
-          run_client inspect --viewport desktop | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["ok"] and x["viewport"]["width"]==1440 and x["httpStatus"]==200; print(json.dumps(x))'
-          run_client inspect --viewport mobile | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["ok"] and x["viewport"]["width"]==390 and x["httpStatus"]==200; print(json.dumps(x))'
-          sudo -n systemctl is-active channeldesk-browser.service
-          sudo -n systemctl enable channeldesk-browser.service
-          trap 'rm -rf -- "$stage"' EXIT
-          echo "CHANNELDESK_BROWSER_DEPLOYED"
+          sudo -n /bin/bash "$stage/upgrade.sh" "$stage"
           REMOTE
