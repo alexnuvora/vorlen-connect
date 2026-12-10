@@ -1,0 +1,65 @@
+name: Install ChannelDesk private Facebook setup
+on:
+  push:
+    branches: [main]
+    paths: ['channeldesk-facebook-setup/**','.github/workflows/channeldesk-facebook-setup.yml']
+  pull_request:
+    paths: ['channeldesk-facebook-setup/**','.github/workflows/channeldesk-facebook-setup.yml']
+permissions:
+  contents: read
+concurrency:
+  group: channeldesk-oracle-browser
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify imported ChannelDesk files
+        working-directory: channeldesk-facebook-setup
+        run: |
+          set -euo pipefail
+          test "$(git hash-object facebook_setup_worker.py)" = 631751f388e441f7325aee7478226b46635cf152
+          test "$(git hash-object channeldesk-facebook-setup.service)" = 6fc6f4d49db56384f92d6b3f10fa5d4a8be75b73
+          test "$(git hash-object test_facebook_setup.py)" = 1f9857ace4e6c94483d20e09dca626bfb4eccbec
+          python3 -m venv "$RUNNER_TEMP/facebook-setup"
+          "$RUNNER_TEMP/facebook-setup/bin/pip" install --disable-pip-version-check --only-binary=:all: cryptography==46.0.3
+          "$RUNNER_TEMP/facebook-setup/bin/python" -m unittest discover -p 'test_*.py'
+          "$RUNNER_TEMP/facebook-setup/bin/python" -m py_compile facebook_setup_worker.py
+          bash -n install.sh
+  install:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install private login service in standby
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY="$(mktemp)"
+          KNOWN="$(mktemp)"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          test -n "$SSH_PRIVATE_KEY"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$KEY"
+          unset SSH_PRIVATE_KEY
+          ssh-keygen -y -P '' -f "$KEY" >/dev/null
+          HOST=ubuntu@145.241.230.145
+          SSH_OPTS=(-i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN" -o ConnectTimeout=20 -o ServerAliveInterval=10 -o ServerAliveCountMax=2)
+          STAGE="$(ssh "${SSH_OPTS[@]}" "$HOST" 'mktemp -d /tmp/channeldesk-facebook-setup.XXXXXXXX')"
+          [[ "$STAGE" =~ ^/tmp/channeldesk-facebook-setup\.[A-Za-z0-9]+$ ]]
+          scp "${SSH_OPTS[@]}" channeldesk-facebook-setup/{facebook_setup_worker.py,channeldesk-facebook-setup.service,install.sh} "$HOST:$STAGE/"
+          ssh "${SSH_OPTS[@]}" "$HOST" "bash -se -- '$STAGE'" <<'REMOTE'
+          set -euo pipefail
+          stage="$1"
+          trap 'rm -rf -- "$stage"' EXIT
+          sudo -n /bin/bash "$stage/install.sh" "$stage"
+          REMOTE
