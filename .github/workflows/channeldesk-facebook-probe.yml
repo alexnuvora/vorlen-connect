@@ -1,0 +1,86 @@
+name: Diagnose ChannelDesk sandboxed browser startup
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/channeldesk-facebook-probe.yml']
+permissions:
+  contents: read
+concurrency:
+  group: channeldesk-oracle-browser
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Test anonymous browser startup with production sandbox limits
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY="$(mktemp)"
+          KNOWN="$(mktemp)"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          test -n "$SSH_PRIVATE_KEY"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$KEY"
+          unset SSH_PRIVATE_KEY
+          ssh -i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN" -o ConnectTimeout=20 ubuntu@145.241.230.145 'sudo -n bash -se' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname)" = vorlen
+          svc=channeldesk-facebook-setup.service
+          test "$(systemctl is-active "$svc")" = active
+          test "$(systemctl show "$svc" -p TasksCurrent --value)" = 1
+          test "$(git hash-object /opt/channeldesk-facebook-setup/facebook_setup_worker.py)" = 446bf49301299245514b4ac8343d1070fcea4ff9
+          test "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge 563200
+          # Anonymous smoke test only. Do not use the real worker credentials or vault.
+          # Separate state directory, same sandbox and cgroup limits.
+          systemd-run --quiet --wait --pipe --collect --uid=channeldesk-facebook-setup --property=NoNewPrivileges=yes --property=MemoryHigh=320M --property=MemoryMax=450M --property=CPUQuota=70% --property=TasksMax=128 --property=ProtectSystem=strict --property=StateDirectory=channeldesk-facebook-probe --property=StateDirectoryMode=0700 --property=ProtectHome=true --property=ProtectProc=invisible --property=PrivateTmp=true --property=RuntimeMaxSec=75s --property=IPAddressDeny="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10 127.0.0.0/8 ::1/128" --property=IPAddressAllow=127.0.0.53/32 --setenv=HOME=/var/lib/channeldesk-facebook-probe --setenv=PLAYWRIGHT_BROWSERS_PATH=/opt/vorlen-session-browsers /opt/vorlen-session-venv/bin/python - <<'PY'
+          import sys,re,time
+          sys.path.insert(0,'/opt/channeldesk-facebook-setup')
+          from facebook_setup_worker import allowed_url
+          from playwright.sync_api import sync_playwright
+          stage='playwright'
+          try:
+              with sync_playwright() as p:
+                  stage='chromium_launch'
+                  print('PROBE_STAGE='+stage,flush=True)
+                  b=p.chromium.launch(channel="chromium",headless=True,chromium_sandbox=True,args=["--disable-dev-shm-usage","--disable-quic","--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],timeout=20000)
+                  try:
+                      stage='context'
+                      print('PROBE_STAGE='+stage,flush=True)
+                      c=b.new_context(viewport={"width":960,"height":700},locale="en-GB",accept_downloads=False,service_workers="block")
+                      stage='routing'
+                      c.route("**/*",lambda r:r.continue_() if allowed_url(r.request.url,r.request.is_navigation_request()) else r.abort())
+                      c.route_web_socket("**/*",lambda ws:ws.close())
+                      stage='new_page'
+                      print('PROBE_STAGE='+stage,flush=True)
+                      page=c.new_page()
+                      c.on("page",lambda other:other.close() if other!=page else None)
+                      page.set_default_timeout(10000)
+                      stage='navigation'
+                      print('PROBE_STAGE='+stage,flush=True)
+                      response=page.goto("https://www.facebook.com/login/",wait_until="domcontentloaded",timeout=20000)
+                      print('PROBE_HTTP='+str(response.status if response else 'none'),flush=True)
+                      stage='screenshot'
+                      assert allowed_url(page.url,True)
+                      img=page.screenshot(type="jpeg",quality=58,timeout=10000,animations="disabled")
+                      assert img[:2]==b'\xff\xd8' and len(img)<=600000
+                      print('PROBE_JPEG_BYTES='+str(len(img)),flush=True)
+                      print('PROBE_SUCCESS',flush=True)
+                  finally:
+                      b.close()
+          except Exception as e:
+              # Print only fixed stage, error class and recognized network codes.
+              message=str(e)
+              codes=sorted(set(re.findall(r'net::ERR_[A-Z0-9_]+',message)))
+              print('PROBE_FAILED_STAGE='+stage,flush=True)
+              print('PROBE_ERROR_TYPE='+type(e).__name__,flush=True)
+              print('PROBE_NETWORK_CODES='+','.join(codes),flush=True)
+              for marker in ['Target page, context or browser has been closed','No usable sandbox','Permission denied','Timeout','Executable doesn\'t exist','Target closed','Connection closed','SIGKILL','SIGSEGV','pthread_create','Resource temporarily unavailable']:
+                  if marker.lower() in message.lower(): print('PROBE_ERROR_MARKER='+marker,flush=True)
+              sys.exit(1)
+          PY
+          REMOTE
