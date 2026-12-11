@@ -65,7 +65,9 @@ jobs:
                       print("QUOTA="+json.dumps({"domain":suffix,"name":name,"available":value.available,"used":value.used}),flush=True)
                   except oci.exceptions.ServiceError as exc:
                       print("QUOTA_UNKNOWN="+json.dumps({"domain":suffix,"name":name,**error_info(exc)}),flush=True)
-              for cpu,ram in ((2,12),(1,6)):
+              # Prefer practical 6 GB candidates, then broaden CPU/RAM placement options.
+              # Do not pin a fault domain: let OCI report any eligible host.
+              for cpu,ram in ((1,6),(1,4),(1,3),(1,8),(1,12),(2,12)):
                   try:
                       model=oci.core.models
                       details=model.CreateComputeCapacityReportDetails(compartment_id=tenancy,availability_domain=domain,shape_availabilities=[model.CreateCapacityReportShapeAvailabilityDetails(instance_shape="VM.Standard.A1.Flex",instance_shape_config=model.CapacityReportInstanceShapeConfig(ocpus=cpu,memory_in_gbs=ram))])
