@@ -1,0 +1,79 @@
+name: Oracle Always Free A1 capacity check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/oracle-always-free-capacity.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: oracle-always-free-capacity
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install OCI SDK
+        run: python -m pip install --disable-pip-version-check 'oci==2.194.0'
+      - name: Check London AD-1 and AD-3 (no resource provisioning)
+        env:
+          OCI_CONFIG_SECRET: ${{ secrets.VORLEN_OCI_CONFIG }}
+          OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s' "$OCI_API_PRIVATE_KEY" > "$D/key.pem"
+          printf '%s\n' "$OCI_CONFIG_SECRET" > "$D/config"
+          sed -i "s#^[[:space:]]*key_file[[:space:]]*=.*#key_file=$D/key.pem#" "$D/config"
+          unset OCI_CONFIG_SECRET OCI_API_PRIVATE_KEY
+          OCI_CONFIG_FILE="$D/config" python - <<'PY'
+          import json, os, oci
+          cfg=oci.config.from_file(os.environ["OCI_CONFIG_FILE"])
+          tenancy=cfg["tenancy"]
+          cfg["region"]="uk-london-1"
+          identity=oci.identity.IdentityClient(cfg,timeout=(10,25))
+          core=oci.core.ComputeClient(cfg,timeout=(10,25))
+          limits=oci.limits.LimitsClient(cfg,timeout=(10,25))
+          def error_info(exc):
+              return {"status":getattr(exc,"status",None),"code":getattr(exc,"code",type(exc).__name__)}
+          try:
+              subscriptions=identity.list_region_subscriptions(tenancy).data
+              home=next((x.region_name for x in subscriptions if x.is_home_region),None)
+              print("HOME_REGION="+str(home),flush=True)
+              if home!="uk-london-1":
+                  print("CHECK_BLOCKED_NOT_HOME_REGION")
+                  raise SystemExit(1)
+              domains=[x.name for x in identity.list_availability_domains(tenancy).data]
+          except oci.exceptions.ServiceError as exc:
+              print("DISCOVERY_ERROR="+json.dumps(error_info(exc)))
+              raise SystemExit(1)
+          # Service limit checks are distinct from physical host capacity.
+          for suffix in ("AD-1","AD-3"):
+              domain=next((x for x in domains if x.endswith("-"+suffix)),None)
+              if not domain:
+                  print("DOMAIN_NOT_FOUND="+suffix,flush=True)
+                  continue
+              print("DOMAIN="+suffix,flush=True)
+              for name in ("standard-a1-core-count","standard-a1-memory-count"):
+                  try:
+                      value=limits.get_resource_availability("compute",name,tenancy,availability_domain=domain).data
+                      print("QUOTA="+json.dumps({"domain":suffix,"name":name,"available":value.available,"used":value.used}),flush=True)
+                  except oci.exceptions.ServiceError as exc:
+                      print("QUOTA_UNKNOWN="+json.dumps({"domain":suffix,"name":name,**error_info(exc)}),flush=True)
+              for cpu,ram in ((2,12),(1,6)):
+                  try:
+                      model=oci.core.models
+                      details=model.CreateComputeCapacityReportDetails(compartment_id=tenancy,availability_domain=domain,shape_availabilities=[model.CreateCapacityReportShapeAvailabilityDetails(instance_shape="VM.Standard.A1.Flex",instance_shape_config=model.CapacityReportInstanceShapeConfig(ocpus=cpu,memory_in_gbs=ram))])
+                      report=core.create_compute_capacity_report(details).data
+                      rows=[{"status":a.availability_status,"count":a.available_count} for a in report.shape_availabilities]
+                      print("CAPACITY="+json.dumps({"domain":suffix,"ocpus":cpu,"ram_gb":ram,"results":rows}),flush=True)
+                  except oci.exceptions.ServiceError as exc:
+                      print("CAPACITY_UNKNOWN="+json.dumps({"domain":suffix,"ocpus":cpu,"ram_gb":ram,**error_info(exc)}),flush=True)
+          # No instance launch, reservation, upgrade, deletion or network change.
+          print("READ_ONLY_CAPACITY_CHECK_COMPLETE",flush=True)
+          PY
