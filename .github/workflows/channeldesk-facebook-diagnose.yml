@@ -42,5 +42,15 @@ jobs:
           echo "OOM_EVENTS_2H=$(journalctl -u "$svc" --since '2 hours ago' --no-pager | grep -Eic 'oom-kill|out of memory|killed by the OOM killer' || true)"
           cg="$(systemctl show "$svc" -p ControlGroup --value)"
           if [[ "$cg" = /system.slice/channeldesk-facebook-setup.service ]] && test -r "/sys/fs/cgroup$cg/memory.events"; then cat "/sys/fs/cgroup$cg/memory.events"; fi
+          if [[ "$cg" = /system.slice/channeldesk-facebook-setup.service ]] && test -r "/sys/fs/cgroup$cg/memory.stat"; then
+            echo "PRIVATE_WORKER_MEMORY_BREAKDOWN"
+            grep -E '^(anon|file|kernel|slab|inactive_file|active_file|shmem|swapcached) ' "/sys/fs/cgroup$cg/memory.stat"
+          fi
+          pid="$(systemctl show "$svc" -p MainPID --value)"
+          if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && test -r "/proc/$pid/status"; then
+            grep -E '^(VmRSS|RssAnon|RssFile|VmSwap|Threads):' "/proc/$pid/status"
+          fi
+          echo "HOST_MEMORY_LARGEST_PROCESSES_KIB"
+          ps -eo comm=,rss= --sort=-rss | head -12
           echo CHANNELDESK_READ_ONLY_DIAGNOSTIC_COMPLETE
           REMOTE
