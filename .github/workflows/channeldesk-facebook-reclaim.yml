@@ -1,0 +1,67 @@
+name: Reclaim idle ChannelDesk private worker memory
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/channeldesk-facebook-reclaim.yml']
+permissions:
+  contents: read
+concurrency:
+  group: channeldesk-oracle-browser
+  cancel-in-progress: false
+jobs:
+  reclaim:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Restart only the idle private browser worker and verify memory
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY="$(mktemp)"
+          KNOWN="$(mktemp)"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          test -n "$SSH_PRIVATE_KEY"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$KEY"
+          unset SSH_PRIVATE_KEY
+          ssh -i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN" -o ConnectTimeout=20 ubuntu@145.241.230.145 'sudo -n bash -se' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname)" = vorlen
+          svc=channeldesk-facebook-setup.service
+          test "$(systemctl is-active "$svc")" = active
+          test "$(git hash-object /opt/channeldesk-facebook-setup/facebook_setup_worker.py)" = 446bf49301299245514b4ac8343d1070fcea4ff9
+          test "$(git hash-object /etc/systemd/system/$svc)" = 6fc6f4d49db56384f92d6b3f10fa5d4a8be75b73
+          test "$(systemctl is-active channeldesk-browser.service)" = active
+          test "$(systemctl is-active channeldesk-browser-relay.service)" = active
+          pid="$(systemctl show "$svc" -p MainPID --value)"
+          [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+          echo "BEFORE_AVAILABLE_KIB=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+          echo "BEFORE_WORKER_RSS_KIB=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status")"
+          echo "BEFORE_WORKER_SWAP_KIB=$(awk '/^VmSwap:/ {print $2}' "/proc/$pid/status")"
+          # Never interrupt an open Chromium instance. Only restart an idle single-task worker.
+          test "$(systemctl show "$svc" -p TasksCurrent --value)" = 1
+          rss="$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status")"
+          swap="$(awk '/^VmSwap:/ {print $2}' "/proc/$pid/status")"
+          test "$((rss+swap))" -ge 196608
+          test "$(systemctl show "$svc" -p TasksCurrent --value)" = 1
+          started="$(date --iso-8601=seconds)"
+          systemctl restart "$svc"
+          sleep 12
+          systemctl is-active --quiet "$svc"
+          systemctl is-enabled --quiet "$svc"
+          test "$(systemctl is-active channeldesk-browser.service)" = active
+          test "$(systemctl is-active channeldesk-browser-relay.service)" = active
+          pid="$(systemctl show "$svc" -p MainPID --value)"
+          [[ "$pid" =~ ^[1-9][0-9]*$ ]]
+          available="$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
+          echo "AFTER_AVAILABLE_KIB=$available"
+          echo "AFTER_WORKER_RSS_KIB=$(awk '/^VmRSS:/ {print $2}' "/proc/$pid/status")"
+          echo "AFTER_WORKER_SWAP_KIB=$(awk '/^VmSwap:/ {print $2}' "/proc/$pid/status")"
+          systemctl show "$svc" -p ActiveState -p NRestarts -p TasksCurrent -p MemoryCurrent
+          if journalctl -u "$svc" --since "$started" --no-pager | grep -q 'Facebook setup transport unavailable'; then exit 1; fi
+          if [ "$available" -ge 563200 ]; then echo BROWSER_MEMORY_THRESHOLD_MET; else echo BROWSER_MEMORY_STILL_INSUFFICIENT; fi
+          echo CHANNELDESK_IDLE_WORKER_RESTART_PASS
+          REMOTE
