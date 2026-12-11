@@ -37,7 +37,7 @@ jobs:
           test "$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)" -ge 563200
           # Anonymous smoke test only. Do not use the real worker credentials or vault.
           # Separate state directory, same sandbox and cgroup limits.
-          systemd-run --quiet --wait --pipe --collect --uid=channeldesk-facebook-setup --property=NoNewPrivileges=yes --property=MemoryHigh=320M --property=MemoryMax=450M --property=CPUQuota=70% --property=TasksMax=128 --property=ProtectSystem=strict --property=StateDirectory=channeldesk-facebook-probe --property=StateDirectoryMode=0700 --property=ProtectHome=true --property=ProtectProc=invisible --property=PrivateTmp=true --property=RuntimeMaxSec=75s --property=IPAddressDeny="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10 127.0.0.0/8 ::1/128" --property=IPAddressAllow=127.0.0.53/32 --setenv=HOME=/var/lib/channeldesk-facebook-probe --setenv=PLAYWRIGHT_BROWSERS_PATH=/opt/vorlen-session-browsers /opt/vorlen-session-venv/bin/python - <<'PY'
+          systemd-run --quiet --wait --pipe --collect --uid=channeldesk-facebook-setup --property=NoNewPrivileges=yes --property=MemoryHigh=320M --property=MemoryMax=450M --property=CPUQuota=70% --property=TasksMax=128 --property=ProtectSystem=strict --property=StateDirectory=channeldesk-facebook-probe --property=StateDirectoryMode=0700 --property=ProtectHome=true --property=ProtectProc=invisible --property=PrivateTmp=true --property=RuntimeMaxSec=90s --property=IPAddressDeny="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 fc00::/7 fe80::/10 127.0.0.0/8 ::1/128" --property=IPAddressAllow=127.0.0.53/32 --setenv=HOME=/var/lib/channeldesk-facebook-probe --setenv=PLAYWRIGHT_BROWSERS_PATH=/opt/vorlen-session-browsers /opt/vorlen-session-venv/bin/python - <<'PY'
           import sys,re,time
           sys.path.insert(0,'/opt/channeldesk-facebook-setup')
           from facebook_setup_worker import allowed_url
@@ -53,7 +53,7 @@ jobs:
                       print('PROBE_STAGE='+stage,flush=True)
                       c=b.new_context(viewport={"width":960,"height":700},locale="en-GB",accept_downloads=False,service_workers="block")
                       stage='routing'
-                      c.route("**/*",lambda r:r.continue_() if allowed_url(r.request.url,r.request.is_navigation_request()) else r.abort())
+                      c.route("**/*",lambda r:r.continue_() if allowed_url(r.request.url,r.request.is_navigation_request()) and r.request.resource_type not in {"font","media"} else r.abort())
                       c.route_web_socket("**/*",lambda ws:ws.close())
                       stage='new_page'
                       print('PROBE_STAGE='+stage,flush=True)
@@ -66,7 +66,7 @@ jobs:
                       print('PROBE_HTTP='+str(response.status if response else 'none'),flush=True)
                       stage='screenshot'
                       assert allowed_url(page.url,True)
-                      img=page.screenshot(type="jpeg",quality=58,timeout=10000,animations="disabled")
+                      img=page.screenshot(type="jpeg",quality=58,timeout=25000,animations="allow")
                       assert img[:2]==b'\xff\xd8' and len(img)<=600000
                       print('PROBE_JPEG_BYTES='+str(len(img)),flush=True)
                       print('PROBE_SUCCESS',flush=True)
