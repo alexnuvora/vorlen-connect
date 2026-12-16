@@ -1,0 +1,53 @@
+name: Oracle capacity monitor restricted IAM
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --disable-pip-version-check 'oci==2.194.0'
+      - name: Apply approved capacity-only permissions
+        env:
+          OCI_CONFIG_SECRET: ${{ secrets.VORLEN_OCI_CONFIG }}
+          OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s' "$OCI_API_PRIVATE_KEY" > "$D/key.pem"
+          printf '%s\n' "$OCI_CONFIG_SECRET" > "$D/config"
+          sed -i "s#^[[:space:]]*key_file[[:space:]]*=.*#key_file=$D/key.pem#" "$D/config"
+          unset OCI_CONFIG_SECRET OCI_API_PRIVATE_KEY
+          OCI_CONFIG_FILE="$D/config" python - <<'PY'
+          import os, oci, json
+          cfg=oci.config.from_file(os.environ["OCI_CONFIG_FILE"])
+          t=cfg["tenancy"]
+          cfg["region"]="uk-london-1"
+          identity=oci.identity.IdentityClient(cfg,timeout=(10,20))
+          compute=oci.core.ComputeClient(cfg,timeout=(10,20))
+          pages=oci.pagination.list_call_get_all_results
+          if not any(x.is_home_region and x.region_name=='uk-london-1' for x in identity.list_region_subscriptions(t).data): raise SystemExit('Unexpected home region')
+          compartments=[t]+[x.id for x in pages(identity.list_compartments,t,compartment_id_in_subtree=True,access_level="ACCESSIBLE").data if x.lifecycle_state=="ACTIVE"]
+          targets=[(c,i) for c in compartments for i in pages(compute.list_instances,c).data if i.display_name=="vorlen" and i.lifecycle_state=="RUNNING"]
+          if len(targets)!=1: raise SystemExit("Expected exactly one running vorlen instance")
+          c,i=targets[0]
+          name="VorlenRunCommandInstanceOnly"
+          rule="ALL {instance.id = '"+i.id+"'}"
+          groups=[g for g in pages(identity.list_dynamic_groups,t).data if g.name==name]
+          if len(groups)!=1 or groups[0].matching_rule.replace(" ","")!=rule.replace(" ",""): raise SystemExit("Instance group mismatch")
+          policy_name="VorlenCapacityMonitorReadOnly"
+          prefix="Allow dynamic-group "+name+" to "
+          statements=[prefix+x+" in tenancy" for x in ("inspect compartments","inspect tenancies","read instances","inspect volumes","inspect boot-volumes","read limits","manage compute-capacity-reports")]
+          existing=[p for p in pages(identity.list_policies,t).data if p.name==policy_name]
+          if existing:
+              if len(existing)!=1 or set(existing[0].statements)!=set(statements): raise SystemExit("Policy conflict; no changes")
+              print("POLICY_ALREADY_MATCHES")
+          else:
+              identity.create_policy(oci.identity.models.CreatePolicyDetails(compartment_id=t,name=policy_name,description="Approved capacity reports and inventory only; no provisioning",statements=statements))
+              print("CAPACITY_POLICY_CREATED")
+          PY
