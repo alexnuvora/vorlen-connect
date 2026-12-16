@@ -94,9 +94,9 @@ jobs:
           commit=os.environ["GITHUB_SHA"]
           if not re.fullmatch(r"[0-9a-f]{40}",commit): raise SystemExit("Invalid commit")
           script="#!/bin/sh\nset -eu\n"
-          script+="if [ $(id -u) -ne 0 ]; then sudo -n true 2>/dev/null || { echo APPROVED_SUDO_REQUIRED; exit 1; }; fi\n"
+          script+="umask 077\nH=$(getent passwd $(id -u) | cut -d: -f6); test -n \"$H\" && test -w \"$H\" || { echo HOME_NOT_WRITABLE; exit 1; }\nP=\"$H/.oracle-capacity-monitor\"\ncommand -v crontab >/dev/null; command -v flock >/dev/null; command -v timeout >/dev/null\n"
           script+="awk '/MemAvailable:/ {exit ($2<250000)}' /proc/meminfo\n"
-          script+="test ! -e /opt/oracle-capacity-monitor || { echo ALREADY_STAGED; exit 1; }\n"
+          script+="test ! -e \"$P\" || { echo ALREADY_STAGED; exit 1; }\n"
           script+="D=$(mktemp -d); trap 'rm -rf \"$D\"' EXIT\n"
           for name in names:
               url="https://raw.githubusercontent.com/alexnuvora/vorlen-connect/"+commit+"/ops/oracle-capacity-monitor/"+name
@@ -104,9 +104,9 @@ jobs:
               script+="curl -fsS --max-time 20 "+shlex.quote(url)+" -o \"$D/"+name+"\"\n"
               script+="echo '"+sha+"  '\"$D/"+name+"\" | sha256sum -c -\n"
           script+="python3 -m py_compile \"$D/monitor.py\"\n"
-          script+="sudo -n install -d -m 0755 /opt/oracle-capacity-monitor\n"
-          for name in names: script+="sudo -n install -m 0644 \"$D/"+name+"\" /opt/oracle-capacity-monitor/"+name+"\n"
-          script+="echo STAGED_ONLY_NO_TIMER_ENABLED\n"
+          script+="install -d -m 0700 \"$P\"\n"
+          for name in names: script+="install -m 0600 \"$D/"+name+"\" \"$P/"+name+"\"+"\n"
+          script+="echo UNPRIVILEGED_STAGED_NO_CRON_ENABLED\n"
           print("COMMAND_BYTES",len(script.encode()),flush=True)
           if len(script.encode())>4096: raise SystemExit("Command exceeds Oracle limit")
           cmd=client.create_instance_agent_command(m.CreateInstanceAgentCommandDetails(compartment_id=c,display_name="Stage public capacity monitor files",execution_time_out_in_seconds=90,target=m.InstanceAgentCommandTarget(instance_id=i),content=m.InstanceAgentCommandContent(source=m.InstanceAgentCommandSourceViaTextDetails(source_type="TEXT",text=script),output=m.InstanceAgentCommandOutputViaTextDetails(output_type="TEXT")))).data
