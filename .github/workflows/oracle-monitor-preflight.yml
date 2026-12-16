@@ -1,0 +1,56 @@
+name: Oracle monitor preflight (read only)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --disable-pip-version-check 'oci==2.194.0'
+      - name: Discover existing instances and agent status
+        env:
+          OCI_CONFIG_SECRET: ${{ secrets.VORLEN_OCI_CONFIG }}
+          OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s' "$OCI_API_PRIVATE_KEY" > "$D/key.pem"
+          printf '%s\n' "$OCI_CONFIG_SECRET" > "$D/config"
+          sed -i "s#^[[:space:]]*key_file[[:space:]]*=.*#key_file=$D/key.pem#" "$D/config"
+          unset OCI_CONFIG_SECRET OCI_API_PRIVATE_KEY
+          OCI_CONFIG_FILE="$D/config" python - <<'PY'
+          import os, oci, json
+          cfg=oci.config.from_file(os.environ["OCI_CONFIG_FILE"])
+          t=cfg["tenancy"]
+          cfg["region"]="uk-london-1"
+          identity=oci.identity.IdentityClient(cfg,timeout=(10,20))
+          compute=oci.core.ComputeClient(cfg,timeout=(10,20))
+          agent=oci.compute_instance_agent.ComputeInstanceAgentClient(cfg,timeout=(10,20))
+          allpages=oci.pagination.list_call_get_all_results
+          home=next((x.region_name for x in identity.list_region_subscriptions(t).data if x.is_home_region),None)
+          print("HOME_REGION",home)
+          if home!="uk-london-1": raise SystemExit("Unexpected home region")
+          print("DOMAINS",[x.name for x in identity.list_availability_domains(t).data])
+          compartments=[t]+[x.id for x in allpages(identity.list_compartments,t,compartment_id_in_subtree=True,access_level="ACCESSIBLE").data if x.lifecycle_state=="ACTIVE"]
+          for c in compartments:
+              try:
+                  instances=allpages(compute.list_instances,c).data
+              except oci.exceptions.ServiceError as e:
+                  print("INVENTORY_INCOMPLETE",e.status,e.code)
+                  continue
+              for i in instances:
+                  if i.lifecycle_state=="TERMINATED": continue
+                  print("INSTANCE",json.dumps({"name":i.display_name,"shape":i.shape,"state":i.lifecycle_state,"ocpus":getattr(i.shape_config,"ocpus",None),"ram":getattr(i.shape_config,"memory_in_gbs",None)}))
+                  if i.lifecycle_state!="RUNNING": continue
+                  try:
+                      plugins=allpages(agent.list_instance_agent_plugins,compartment_id=c,instanceagent_id=i.id).data
+                      print("RUN_COMMAND",[(p.name,p.status) for p in plugins if "Run Command" in p.name])
+                  except oci.exceptions.ServiceError as e:
+                      print("AGENT_CHECK_BLOCKED",e.status,e.code)
+          print("No commands submitted; no resources changed. Account, storage and OS headroom still require verification.")
+          PY
