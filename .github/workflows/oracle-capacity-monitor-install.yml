@@ -89,21 +89,26 @@ jobs:
               for name in names: archive.add(files/name,arcname=name)
           payload=base64.b64encode(buf.getvalue()).decode()
           digest=hashlib.sha256(buf.getvalue()).hexdigest()
-          # Public source only; no credentials in command payload.
+          # Fetch public files at the exact reviewed workflow commit; verify archive-independent hashes.
+          import shlex
+          commit=os.environ["GITHUB_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}",commit): raise SystemExit("Invalid commit")
           script="#!/bin/sh\nset -eu\n"
           script+="test $(id -u) -eq 0 || { echo ROOT_REQUIRED; exit 1; }\n"
           script+="awk '/MemAvailable:/ {exit ($2<250000)}' /proc/meminfo\n"
           script+="test ! -e /opt/oracle-capacity-monitor || { echo ALREADY_STAGED; exit 1; }\n"
           script+="D=$(mktemp -d); trap 'rm -rf \"$D\"' EXIT\n"
-          script+="printf '%s' '"+payload+"' | base64 -d > \"$D/a.tgz\"\n"
-          script+="echo '"+digest+"  '\"$D/a.tgz\" | sha256sum -c -\n"
-          script+="tar -xzf \"$D/a.tgz\" -C \"$D\"\n"
+          for name in names:
+              url="https://raw.githubusercontent.com/alexnuvora/vorlen-connect/"+commit+"/ops/oracle-capacity-monitor/"+name
+              sha=hashlib.sha256((files/name).read_bytes()).hexdigest()
+              script+="curl -fsS --max-time 20 "+shlex.quote(url)+" -o \"$D/"+name+"\"\n"
+              script+="echo '"+sha+"  '\"$D/"+name+"\" | sha256sum -c -\n"
           script+="python3 -m py_compile \"$D/monitor.py\"\n"
           script+="install -d -m 0755 /opt/oracle-capacity-monitor\n"
           for name in names: script+="install -m 0644 \"$D/"+name+"\" /opt/oracle-capacity-monitor/"+name+"\n"
           script+="echo STAGED_ONLY_NO_TIMER_ENABLED\n"
           print("COMMAND_BYTES",len(script.encode()),flush=True)
-          if len(script.encode())>4096: raise SystemExit("Compressed command exceeds Oracle limit; no command submitted")
+          if len(script.encode())>4096: raise SystemExit("Command exceeds Oracle limit")
           cmd=client.create_instance_agent_command(m.CreateInstanceAgentCommandDetails(compartment_id=c,display_name="Stage public capacity monitor files",execution_time_out_in_seconds=90,target=m.InstanceAgentCommandTarget(instance_id=i),content=m.InstanceAgentCommandContent(source=m.InstanceAgentCommandSourceViaTextDetails(source_type="TEXT",text=script),output=m.InstanceAgentCommandOutputViaTextDetails(output_type="TEXT")))).data
           deadline=time.monotonic()+480
           delay=5
