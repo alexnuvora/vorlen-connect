@@ -7,7 +7,7 @@ jobs:
   inspect:
     if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - run: python -m pip install --disable-pip-version-check 'oci==2.194.0'
       - name: Discover existing instances and agent status
@@ -78,19 +78,30 @@ jobs:
           client=oci.compute_instance_agent.ComputeInstanceAgentClient(cfg,timeout=(10,20))
           script="#!/bin/sh\nset -eu\nfree -m\ncat /proc/loadavg\ndf -Pm /\n"
           cmd=client.create_instance_agent_command(m.CreateInstanceAgentCommandDetails(compartment_id=c,display_name="Read-only monitor headroom",execution_time_out_in_seconds=30,target=m.InstanceAgentCommandTarget(instance_id=i),content=m.InstanceAgentCommandContent(source=m.InstanceAgentCommandSourceViaTextDetails(source_type="TEXT",text=script),output=m.InstanceAgentCommandOutputViaTextDetails(output_type="TEXT")))).data
-          for attempt in range(18):
+          deadline=time.monotonic()+480
+          delay=5
+          while time.monotonic()<deadline:
               try:
-                  execution=client.get_instance_agent_command_execution(cmd.id,i).data
+                  execution=client.get_instance_agent_command_execution(cmd.id,i,retry_strategy=oci.retry.NoneRetryStrategy()).data
               except oci.exceptions.ServiceError as e:
-                  if e.status!=404: raise
-                  time.sleep(5)
+                  if e.status not in (404,429,500,502,503,504): raise
+                  print("POLL_RETRY",e.status,e.code,flush=True)
+                  time.sleep(delay)
+                  delay=min(30,delay*2)
                   continue
+              print("COMMAND_STATUS",execution.delivery_state,execution.lifecycle_state,flush=True)
+              if execution.delivery_state=="EXPIRED": raise SystemExit("Agent delivery expired")
               if execution.lifecycle_state in ("SUCCEEDED","FAILED","TIMED_OUT","CANCELED"):
-                  print("COMMAND_STATE",execution.lifecycle_state)
-                  if execution.lifecycle_state!="SUCCEEDED": raise SystemExit("Diagnostic command failed")
-                  print("HEADROOM",getattr(execution.content,"text",""))
+                  output=execution.content
+                  print("EXIT_CODE",getattr(output,"exit_code",None),flush=True)
+                  print("AGENT_MESSAGE",getattr(output,"message",None),flush=True)
+                  result=getattr(output,"text",None)
+                  if result: print("HEADROOM",result,flush=True)
+                  if execution.lifecycle_state!="SUCCEEDED" or getattr(output,"exit_code",None)!=0 or not result:
+                      raise SystemExit("Diagnostic did not return successful output")
                   break
-              time.sleep(5)
-          else: raise SystemExit("Diagnostic result pending")
+              time.sleep(delay)
+              delay=min(15,delay+5)
+          else: raise SystemExit("Diagnostic still pending after eight minutes; inspect agent delivery and IAM")
           print("No software installed or infrastructure changed.")
           PY
