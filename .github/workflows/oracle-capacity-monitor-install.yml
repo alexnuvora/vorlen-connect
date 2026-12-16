@@ -96,7 +96,7 @@ jobs:
           script="#!/bin/sh\nset -eu\n"
           script+="umask 077\nH=$(getent passwd $(id -u) | cut -d: -f6); test -n \"$H\" && test -w \"$H\" || { echo HOME_NOT_WRITABLE; exit 1; }\nP=\"$H/.oracle-capacity-monitor\"\ncommand -v crontab >/dev/null; command -v flock >/dev/null; command -v timeout >/dev/null\n"
           script+="awk '/MemAvailable:/ {exit ($2<250000)}' /proc/meminfo\n"
-          script+="test ! -e \"$P\" || { echo ALREADY_STAGED; exit 1; }\n"
+          script+='test ! -e "$P" || { echo ALREADY_STAGED; exit 1; }\n'
           script+="D=$(mktemp -d); trap 'rm -rf \"$D\"' EXIT\n"
           for name in names:
               url="https://raw.githubusercontent.com/alexnuvora/vorlen-connect/"+commit+"/ops/oracle-capacity-monitor/"+name
@@ -104,8 +104,8 @@ jobs:
               script+="curl -fsS --max-time 20 "+shlex.quote(url)+" -o \"$D/"+name+"\"\n"
               script+="echo '"+sha+"  '\"$D/"+name+"\" | sha256sum -c -\n"
           script+="python3 -m py_compile \"$D/monitor.py\"\n"
-          script+="install -d -m 0700 \"$P\"\n"
-          for name in names: script+="install -m 0600 \"$D/"+name+"\" \"$P/"+name+"\"+"\n"
+          script+='install -d -m 0700 "$P"\n'
+          for name in names: script+=f'install -m 0600 "$D/{name}" "$P/{name}"\n'
           script+="echo UNPRIVILEGED_STAGED_NO_CRON_ENABLED\n"
           print("COMMAND_BYTES",len(script.encode()),flush=True)
           if len(script.encode())>4096: raise SystemExit("Command exceeds Oracle limit")
