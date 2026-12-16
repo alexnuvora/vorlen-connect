@@ -78,23 +78,32 @@ jobs:
           import time
           m=oci.compute_instance_agent.models
           client=oci.compute_instance_agent.ComputeInstanceAgentClient(cfg,timeout=(10,20))
-          import pathlib, base64, re
+          import pathlib, base64, re, hashlib, gzip
           key=os.environ.get("RESEND_KEY","")
           if not re.fullmatch(r"re_[A-Za-z0-9_-]+",key): raise SystemExit("Missing or invalid Resend secret")
-          # Never transmit the email credential in Run Command payloads or logs.
-          # Stage only public monitor files; credential installation is a separate secure step.
           files=pathlib.Path("ops/oracle-capacity-monitor")
+          names=("monitor.py","requirements.txt","oracle-capacity-monitor.service","oracle-capacity-monitor.timer")
+          import io, tarfile
+          buf=io.BytesIO()
+          with tarfile.open(fileobj=buf,mode="w:gz") as archive:
+              for name in names: archive.add(files/name,arcname=name)
+          payload=base64.b64encode(buf.getvalue()).decode()
+          digest=hashlib.sha256(buf.getvalue()).hexdigest()
+          # Public source only; no credentials in command payload.
           script="#!/bin/sh\nset -eu\n"
           script+="test $(id -u) -eq 0 || { echo ROOT_REQUIRED; exit 1; }\n"
           script+="awk '/MemAvailable:/ {exit ($2<250000)}' /proc/meminfo\n"
           script+="test ! -e /opt/oracle-capacity-monitor || { echo ALREADY_STAGED; exit 1; }\n"
+          script+="D=$(mktemp -d); trap 'rm -rf \"$D\"' EXIT\n"
+          script+="printf '%s' '"+payload+"' | base64 -d > \"$D/a.tgz\"\n"
+          script+="echo '"+digest+"  '\"$D/a.tgz\" | sha256sum -c -\n"
+          script+="tar -xzf \"$D/a.tgz\" -C \"$D\"\n"
+          script+="python3 -m py_compile \"$D/monitor.py\"\n"
           script+="install -d -m 0755 /opt/oracle-capacity-monitor\n"
-          for name in ("monitor.py","requirements.txt","oracle-capacity-monitor.service","oracle-capacity-monitor.timer"):
-              encoded=base64.b64encode((files/name).read_bytes()).decode()
-              script+="printf '%s' '"+encoded+"' | base64 -d > /opt/oracle-capacity-monitor/"+name+"\n"
-          script+="python3 -m py_compile /opt/oracle-capacity-monitor/monitor.py\n"
+          for name in names: script+="install -m 0644 \"$D/"+name+"\" /opt/oracle-capacity-monitor/"+name+"\n"
           script+="echo STAGED_ONLY_NO_TIMER_ENABLED\n"
-
+          print("COMMAND_BYTES",len(script.encode()),flush=True)
+          if len(script.encode())>4096: raise SystemExit("Compressed command exceeds Oracle limit; no command submitted")
           cmd=client.create_instance_agent_command(m.CreateInstanceAgentCommandDetails(compartment_id=c,display_name="Stage public capacity monitor files",execution_time_out_in_seconds=90,target=m.InstanceAgentCommandTarget(instance_id=i),content=m.InstanceAgentCommandContent(source=m.InstanceAgentCommandSourceViaTextDetails(source_type="TEXT",text=script),output=m.InstanceAgentCommandOutputViaTextDetails(output_type="TEXT")))).data
           deadline=time.monotonic()+480
           delay=5
