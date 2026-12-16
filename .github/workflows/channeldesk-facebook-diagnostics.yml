@@ -1,0 +1,47 @@
+name: ChannelDesk private browser diagnostics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/channeldesk-facebook-diagnostics.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: channeldesk-oracle-browser
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Read only private browser service health and bounded failure categories
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          KEY="$(mktemp)"
+          KNOWN="$(mktemp)"
+          trap 'rm -f "$KEY" "$KNOWN"' EXIT
+          test -n "$SSH_PRIVATE_KEY"
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > "$KEY"
+          unset SSH_PRIVATE_KEY
+          ssh-keygen -y -P '' -f "$KEY" >/dev/null
+          ssh -i "$KEY" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KNOWN" -o ConnectTimeout=20 ubuntu@145.241.230.145 'sudo -n bash -se' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname)" = vorlen
+          svc=channeldesk-facebook-setup.service
+          systemctl show "$svc" -p ActiveState -p SubState -p NRestarts -p MemoryCurrent -p MemoryMax -p Result -p TasksCurrent
+          awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/ {print $1,$2,$3}' /proc/meminfo
+          echo "WORKER_HASH=$(git hash-object /opt/channeldesk-facebook-setup/facebook_setup_worker.py)"
+          for category in insufficient_memory browser_start_failed browser_action_failed; do
+            count="$(journalctl -u "$svc" --since '2 hours ago' --no-pager -o cat | grep -xc "Facebook setup failure: $category" || true)"
+            echo "$category=$count"
+          done
+          echo "TRANSPORT_FAILURES=$(journalctl -u "$svc" --since '2 hours ago' --no-pager -o cat | grep -xc 'Facebook setup transport unavailable; retrying without replaying commands' || true)"
+          echo "OOM_EVENTS=$(journalctl -u "$svc" --since '2 hours ago' --no-pager | grep -Eic 'oom-kill|out of memory|killed by the OOM killer' || true)"
+          journalctl -u "$svc" --since '2 hours ago' --no-pager -o short-iso | grep -E 'Facebook setup failure: (insufficient_memory|browser_start_failed|browser_action_failed)$' | tail -10 || true
+          echo CHANNELDESK_READ_ONLY_DIAGNOSTICS_COMPLETE
+          REMOTE
