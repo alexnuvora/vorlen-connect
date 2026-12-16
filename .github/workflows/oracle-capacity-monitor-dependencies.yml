@@ -1,0 +1,126 @@
+name: Oracle monitor dependency preflight
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pip install --disable-pip-version-check 'oci==2.194.0'
+      - name: Discover existing instances and agent status
+        env:
+          RESEND_KEY: ${{ secrets.ORACLE_MONITOR_RESEND_KEY }}
+          OCI_CONFIG_SECRET: ${{ secrets.VORLEN_OCI_CONFIG }}
+          OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s' "$OCI_API_PRIVATE_KEY" > "$D/key.pem"
+          printf '%s\n' "$OCI_CONFIG_SECRET" > "$D/config"
+          sed -i "s#^[[:space:]]*key_file[[:space:]]*=.*#key_file=$D/key.pem#" "$D/config"
+          unset OCI_CONFIG_SECRET OCI_API_PRIVATE_KEY
+          OCI_CONFIG_FILE="$D/config" python - <<'PY'
+          import os, oci, json
+          cfg=oci.config.from_file(os.environ["OCI_CONFIG_FILE"])
+          t=cfg["tenancy"]
+          cfg["region"]="uk-london-1"
+          identity=oci.identity.IdentityClient(cfg,timeout=(10,20))
+          compute=oci.core.ComputeClient(cfg,timeout=(10,20))
+          agent=oci.compute_instance_agent.PluginClient(cfg,timeout=(10,20))
+          allpages=oci.pagination.list_call_get_all_results
+          home=next((x.region_name for x in identity.list_region_subscriptions(t).data if x.is_home_region),None)
+          print("HOME_REGION",home)
+          if home!="uk-london-1": raise SystemExit("Unexpected home region")
+          print("DOMAINS",[x.name for x in identity.list_availability_domains(t).data])
+          compartments=[t]+[x.id for x in allpages(identity.list_compartments,t,compartment_id_in_subtree=True,access_level="ACCESSIBLE").data if x.lifecycle_state=="ACTIVE"]
+          targets=[]
+          a1_cpu=a1_ram=storage=0
+          complete=True
+          block=oci.core.BlockstorageClient(cfg,timeout=(10,20))
+          for c in compartments:
+              try:
+                  instances=allpages(compute.list_instances,c).data
+              except oci.exceptions.ServiceError as e:
+                  complete=False
+                  print("INVENTORY_INCOMPLETE",e.status,e.code)
+                  continue
+              for i in instances:
+                  if i.lifecycle_state=="TERMINATED": continue
+                  print("INSTANCE",json.dumps({"name":i.display_name,"shape":i.shape,"state":i.lifecycle_state,"ocpus":getattr(i.shape_config,"ocpus",None),"ram":getattr(i.shape_config,"memory_in_gbs",None)}))
+                  if i.shape=="VM.Standard.A1.Flex":
+                      a1_cpu+=i.shape_config.ocpus
+                      a1_ram+=i.shape_config.memory_in_gbs
+                  if i.lifecycle_state!="RUNNING": continue
+                  try:
+                      plugins=allpages(agent.list_instance_agent_plugins,compartment_id=c,instanceagent_id=i.id).data
+                      if i.display_name=="vorlen" and any(p.name=="Compute Instance Run Command" and p.status=="RUNNING" for p in plugins): targets.append((c,i.id))
+                      print("RUN_COMMAND",[(p.name,p.status) for p in plugins if "Run Command" in p.name])
+                  except oci.exceptions.ServiceError as e:
+                      print("AGENT_CHECK_BLOCKED",e.status,e.code)
+              try:
+                  volumes=allpages(block.list_volumes,compartment_id=c).data
+                  for ad in identity.list_availability_domains(t).data:
+                      volumes+=allpages(block.list_boot_volumes,availability_domain=ad.name,compartment_id=c).data
+                  storage+=sum(v.size_in_gbs for v in volumes if v.lifecycle_state!="TERMINATED")
+              except oci.exceptions.ServiceError as e:
+                  complete=False
+                  print("STORAGE_CHECK_BLOCKED",e.status,e.code)
+          print("VISIBLE_USAGE",json.dumps({"a1_ocpus":a1_cpu,"a1_ram_gb":a1_ram,"storage_gb":storage,"visible_inventory_complete":complete}))
+          print("Account billing status and full tenancy visibility are not verified; no free eligibility claim.")
+          if len(targets)!=1: raise SystemExit("Expected exactly one eligible vorlen instance")
+          c,i=targets[0]
+          import time
+          m=oci.compute_instance_agent.models
+          client=oci.compute_instance_agent.ComputeInstanceAgentClient(cfg,timeout=(10,20))
+          script="""#!/bin/sh
+          set -eu
+          umask 077
+          H=$(getent passwd $(id -u) | cut -d: -f6)
+          P="$H/.oracle-capacity-monitor"
+          test -f "$P/monitor.py"
+          awk '/MemAvailable:/ {exit ($2<250000)}' /proc/meminfo
+          df -Pk "$P" | awk 'NR==2 {exit ($4<1048576)}'
+          cd "$P"
+          nice -n 15 timeout 180 python3 -m venv venv
+          nice -n 15 timeout 180 venv/bin/python -m pip install --only-binary=:all: --no-cache-dir -r requirements.txt
+          venv/bin/python -m py_compile monitor.py
+          nice -n 15 timeout 60 venv/bin/python -c 'import oci; s=oci.auth.signers.InstancePrincipalsSecurityTokenSigner(); c=oci.identity.IdentityClient({"region":"uk-london-1"},signer=s,timeout=(5,10)); print("DOMAIN_COUNT",len(c.list_availability_domains(s.tenancy_id).data))'
+          echo DEPENDENCIES_READY_NO_CRON
+          """
+          import textwrap
+          script=textwrap.dedent(script)
+          if len(script.encode())>4096: raise SystemExit("Command too large")
+          cmd=client.create_instance_agent_command(m.CreateInstanceAgentCommandDetails(compartment_id=c,display_name="Install isolated monitor dependencies",execution_time_out_in_seconds=420,target=m.InstanceAgentCommandTarget(instance_id=i),content=m.InstanceAgentCommandContent(source=m.InstanceAgentCommandSourceViaTextDetails(source_type="TEXT",text=script),output=m.InstanceAgentCommandOutputViaTextDetails(output_type="TEXT")))).data
+          deadline=time.monotonic()+900
+          delay=5
+          while time.monotonic()<deadline:
+              try:
+                  execution=client.get_instance_agent_command_execution(cmd.id,i,retry_strategy=oci.retry.NoneRetryStrategy()).data
+              except oci.exceptions.ServiceError as e:
+                  if e.status not in (404,429,500,502,503,504): raise
+                  print("POLL_RETRY",e.status,e.code,flush=True)
+                  time.sleep(delay)
+                  delay=min(30,delay*2)
+                  continue
+              print("COMMAND_STATUS",execution.delivery_state,execution.lifecycle_state,flush=True)
+              if execution.delivery_state=="EXPIRED": raise SystemExit("Agent delivery expired")
+              if execution.lifecycle_state in ("SUCCEEDED","FAILED","TIMED_OUT","CANCELED"):
+                  output=execution.content
+                  print("EXIT_CODE",getattr(output,"exit_code",None),flush=True)
+                  print("AGENT_MESSAGE",getattr(output,"message",None),flush=True)
+                  result=getattr(output,"text",None)
+                  if result: print("HEADROOM",result,flush=True)
+                  if execution.lifecycle_state!="SUCCEEDED" or getattr(output,"exit_code",None)!=0 or not result:
+                      raise SystemExit("Diagnostic did not return successful output")
+                  break
+              time.sleep(delay)
+              delay=min(15,delay+5)
+          else: raise SystemExit("Diagnostic still pending after eight minutes; inspect agent delivery and IAM")
+          print("Dependency preflight complete; no cron enabled or credentials transferred.")
+          PY
