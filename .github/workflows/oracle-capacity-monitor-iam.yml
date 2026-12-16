@@ -39,7 +39,9 @@ jobs:
           name="VorlenRunCommandInstanceOnly"
           rule="ALL {instance.id = '"+i.id+"'}"
           groups=[g for g in pages(identity.list_dynamic_groups,t).data if g.name==name]
-          if len(groups)!=1 or groups[0].matching_rule.replace(" ","")!=rule.replace(" ",""): raise SystemExit("Instance group mismatch")
+          if len(groups)!=1: raise SystemExit("Instance group missing or ambiguous")
+          group=identity.get_dynamic_group(groups[0].id).data
+          if not group.matching_rule or group.matching_rule.replace(" ","")!=rule.replace(" ",""): raise SystemExit("Instance group mismatch")
           policy_name="VorlenCapacityMonitorReadOnly"
           prefix="Allow dynamic-group "+name+" to "
           statements=[prefix+x+" in tenancy" for x in ("inspect compartments","inspect tenancies","read instances","inspect volumes","inspect boot-volumes","read limits","manage compute-capacity-reports")]
