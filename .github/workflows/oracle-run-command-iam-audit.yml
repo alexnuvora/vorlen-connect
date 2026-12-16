@@ -1,0 +1,50 @@
+name: Oracle Run Command IAM audit (read only)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install --disable-pip-version-check 'oci==2.194.0'
+      - name: Audit existing instance IAM permissions
+        env:
+          OCI_CONFIG_SECRET: ${{ secrets.VORLEN_OCI_CONFIG }}
+          OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          D="$(mktemp -d)"
+          trap 'rm -rf "$D"' EXIT
+          printf '%s' "$OCI_API_PRIVATE_KEY" > "$D/key.pem"
+          printf '%s\n' "$OCI_CONFIG_SECRET" > "$D/config"
+          sed -i "s#^[[:space:]]*key_file[[:space:]]*=.*#key_file=$D/key.pem#" "$D/config"
+          unset OCI_CONFIG_SECRET OCI_API_PRIVATE_KEY
+          OCI_CONFIG_FILE="$D/config" python - <<'PY'
+          import os, oci, json
+          cfg=oci.config.from_file(os.environ["OCI_CONFIG_FILE"])
+          t=cfg["tenancy"]
+          cfg["region"]="uk-london-1"
+          identity=oci.identity.IdentityClient(cfg,timeout=(10,20))
+          compute=oci.core.ComputeClient(cfg,timeout=(10,20))
+          pages=oci.pagination.list_call_get_all_results
+          compartments=[t]+[x.id for x in pages(identity.list_compartments,t,compartment_id_in_subtree=True,access_level="ACCESSIBLE").data if x.lifecycle_state=="ACTIVE"]
+          targets=[(c,i) for c in compartments for i in pages(compute.list_instances,c).data if i.display_name=="vorlen" and i.lifecycle_state=="RUNNING"]
+          if len(targets)!=1: raise SystemExit("Expected exactly one running vorlen instance")
+          c,i=targets[0]
+          groups=pages(identity.list_dynamic_groups,t).data
+          # Never print OCIDs, matching rules or policy statements into public logs.
+          exact=[g for g in groups if g.matching_rule.replace(" ","").lower() in ("instance.id='"+i.id.lower()+"'","all{instance.id='"+i.id.lower()+"'}","any{instance.id='"+i.id.lower()+"'}")]
+          print("DYNAMIC_GROUP_COUNT",len(groups))
+          print("EXACT_INSTANCE_GROUP_COUNT",len(exact))
+          policies=[p for compartment in compartments for p in pages(identity.list_policies,compartment).data if p.lifecycle_state=="ACTIVE"]
+          statements=[s for p in policies for s in p.statements]
+          relevant=[s for s in statements if "instance-agent-command-execution" in s.lower() or "all-resources" in s.lower()]
+          print("POLICY_COUNT",len(policies))
+          print("POTENTIALLY_RELEVANT_STATEMENTS",len(relevant))
+          print("EXACT_GROUP_REFERENCED",any(g.name.lower() in s.lower() for g in exact for s in relevant))
+          print("AUDIT_ONLY: no IAM changes. Existing broad or conditional rules require review in OCI console before mutation.")
+          PY
