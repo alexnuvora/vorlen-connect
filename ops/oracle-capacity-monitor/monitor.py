@@ -45,19 +45,11 @@ def main():
                 report=core.create_compute_capacity_report(m.CreateComputeCapacityReportDetails(compartment_id=t,availability_domain=d,shape_availabilities=[m.CreateCapacityReportShapeAvailabilityDetails(instance_shape="VM.Standard.A1.Flex",instance_shape_config=m.CapacityReportInstanceShapeConfig(ocpus=c,memory_in_gbs=r))])).data
                 if any(a.availability_status=="AVAILABLE" and (a.available_count or 0)>0 for a in report.shape_availabilities):
                     found.append({"domain":d,"ocpus":c,"ram_gb":r})
-        # Billing status cannot be inferred from quota; alerts are conditional.
-        previous=state.get("notified",[])
-        fresh=[x for x in found if x not in previous]
-        if fresh:
-            day=time.strftime("%Y-%m-%d",time.gmtime())
-            if state.get("email_day")==day: return
-            payload={"from":os.environ["ALERT_FROM"],"to":[os.environ["ALERT_TO"]],"subject":"Oracle A1 capacity detected — eligibility pending","text":json.dumps({"new_capacity":fresh,"shape":"VM.Standard.A1.Flex","visible_usage":{"ocpus":cpu,"ram_gb":ram,"storage_gb":storage},"account_billing_status":"unverified; do not provision","capacity_not_guaranteed":True},indent=2)}
-            req=urllib.request.Request("https://api.resend.com/emails",data=json.dumps(payload).encode(),headers={"Authorization":"Bearer "+os.environ["RESEND_API_KEY"],"Content-Type":"application/json"},method="POST")
-            with urllib.request.urlopen(req,timeout=10) as response: response.read()
-            state["email_day"]=day
-            state["notified"]=previous+fresh
-        state.update({"retry_after":0,"failures":0,"last_success":time.time(),"last_capacity":found})
+        # Fail closed: quota and inventory do not establish billing eligibility.
+        # Until an authoritative billing verification is implemented, never email.
+        state.update({"retry_after":0,"failures":0,"last_success":time.time(),"last_capacity":found,"eligibility_verified":False})
         save(state)
+        return
     except Exception as e:
         failures=state.get("failures",0)+1
         state.update({"failures":failures,"retry_after":time.time()+min(3600,300*2**min(failures-1,4))})
