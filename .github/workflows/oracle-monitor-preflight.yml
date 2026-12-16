@@ -30,7 +30,7 @@ jobs:
           cfg["region"]="uk-london-1"
           identity=oci.identity.IdentityClient(cfg,timeout=(10,20))
           compute=oci.core.ComputeClient(cfg,timeout=(10,20))
-          agent=oci.compute_instance_agent.ComputeInstanceAgentClient(cfg,timeout=(10,20))
+          agent=oci.compute_instance_agent.PluginClient(cfg,timeout=(10,20))
           allpages=oci.pagination.list_call_get_all_results
           home=next((x.region_name for x in identity.list_region_subscriptions(t).data if x.is_home_region),None)
           print("HOME_REGION",home)
