@@ -1,0 +1,21 @@
+[Unit]
+Description=Read-only Oracle A1 capacity monitor
+After=network-online.target
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=oracle-capacity-monitor
+EnvironmentFile=/etc/oracle-capacity-monitor/credentials
+ExecStart=/opt/oracle-capacity-monitor/venv/bin/python /opt/oracle-capacity-monitor/monitor.py
+MemoryMax=128M
+MemorySwapMax=0
+CPUQuota=20%
+Nice=15
+RuntimeMaxSec=240
+TimeoutStartSec=240
+TasksMax=16
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
