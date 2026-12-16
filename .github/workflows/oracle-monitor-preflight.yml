@@ -37,20 +37,60 @@ jobs:
           if home!="uk-london-1": raise SystemExit("Unexpected home region")
           print("DOMAINS",[x.name for x in identity.list_availability_domains(t).data])
           compartments=[t]+[x.id for x in allpages(identity.list_compartments,t,compartment_id_in_subtree=True,access_level="ACCESSIBLE").data if x.lifecycle_state=="ACTIVE"]
+          targets=[]
+          a1_cpu=a1_ram=storage=0
+          complete=True
+          block=oci.core.BlockstorageClient(cfg,timeout=(10,20))
           for c in compartments:
               try:
                   instances=allpages(compute.list_instances,c).data
               except oci.exceptions.ServiceError as e:
+                  complete=False
                   print("INVENTORY_INCOMPLETE",e.status,e.code)
                   continue
               for i in instances:
                   if i.lifecycle_state=="TERMINATED": continue
                   print("INSTANCE",json.dumps({"name":i.display_name,"shape":i.shape,"state":i.lifecycle_state,"ocpus":getattr(i.shape_config,"ocpus",None),"ram":getattr(i.shape_config,"memory_in_gbs",None)}))
+                  if i.shape=="VM.Standard.A1.Flex":
+                      a1_cpu+=i.shape_config.ocpus
+                      a1_ram+=i.shape_config.memory_in_gbs
                   if i.lifecycle_state!="RUNNING": continue
                   try:
                       plugins=allpages(agent.list_instance_agent_plugins,compartment_id=c,instanceagent_id=i.id).data
+                      if i.display_name=="vorlen" and any(p.name=="Compute Instance Run Command" and p.status=="RUNNING" for p in plugins): targets.append((c,i.id))
                       print("RUN_COMMAND",[(p.name,p.status) for p in plugins if "Run Command" in p.name])
                   except oci.exceptions.ServiceError as e:
                       print("AGENT_CHECK_BLOCKED",e.status,e.code)
-          print("No commands submitted; no resources changed. Account, storage and OS headroom still require verification.")
+              try:
+                  volumes=allpages(block.list_volumes,c).data
+                  for ad in identity.list_availability_domains(t).data:
+                      volumes+=allpages(block.list_boot_volumes,ad.name,c).data
+                  storage+=sum(v.size_in_gbs for v in volumes if v.lifecycle_state!="TERMINATED")
+              except oci.exceptions.ServiceError as e:
+                  complete=False
+                  print("STORAGE_CHECK_BLOCKED",e.status,e.code)
+          print("VISIBLE_USAGE",json.dumps({"a1_ocpus":a1_cpu,"a1_ram_gb":a1_ram,"storage_gb":storage,"visible_inventory_complete":complete}))
+          print("Account billing status and full tenancy visibility are not verified; no free eligibility claim.")
+          if len(targets)!=1: raise SystemExit("Expected exactly one eligible vorlen instance")
+          c,i=targets[0]
+          import time
+          m=oci.compute_instance_agent.models
+          client=oci.compute_instance_agent.ComputeInstanceAgentClient(cfg,timeout=(10,20))
+          script="#!/bin/sh\nset -eu\nfree -m\ncat /proc/loadavg\ndf -Pm /\n"
+          cmd=client.create_instance_agent_command(m.CreateInstanceAgentCommandDetails(compartment_id=c,display_name="Read-only monitor headroom",execution_time_out_in_seconds=30,target=m.InstanceAgentCommandTarget(instance_id=i),content=m.InstanceAgentCommandContent(source=m.InstanceAgentCommandSourceViaTextDetails(source_type="TEXT",text=script),output=m.InstanceAgentCommandOutputViaTextDetails(output_type="TEXT")))).data
+          for attempt in range(18):
+              try:
+                  execution=client.get_instance_agent_command_execution(cmd.id,i).data
+              except oci.exceptions.ServiceError as e:
+                  if e.status!=404: raise
+                  time.sleep(5)
+                  continue
+              if execution.lifecycle_state in ("SUCCEEDED","FAILED","TIMED_OUT","CANCELED"):
+                  print("COMMAND_STATE",execution.lifecycle_state)
+                  if execution.lifecycle_state!="SUCCEEDED": raise SystemExit("Diagnostic command failed")
+                  print("HEADROOM",getattr(execution.content,"text",""))
+                  break
+              time.sleep(5)
+          else: raise SystemExit("Diagnostic result pending")
+          print("No software installed or infrastructure changed.")
           PY
