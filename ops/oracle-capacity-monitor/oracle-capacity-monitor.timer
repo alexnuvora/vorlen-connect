@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Oracle A1 capacity every five minutes
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+AccuracySec=5s
+Unit=oracle-capacity-monitor.service
+[Install]
+WantedBy=timers.target
