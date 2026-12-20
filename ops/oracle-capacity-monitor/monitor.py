@@ -4,7 +4,8 @@ import json, os, time, urllib.request, pathlib
 import oci
 
 STATE=pathlib.Path(os.environ.get("MONITOR_STATE","/var/lib/oracle-capacity-monitor/state.json"))
-CONFIGS=((1,6),(1,4),(1,3),(1,5),(1,7),(1,8),(1,10),(1,12),(2,12))
+TARGET_OCPUS = 2
+TARGET_RAM_GB = 12
 def save(state):
     tmp=STATE.with_suffix(".tmp")
     tmp.write_text(json.dumps(state))
@@ -40,11 +41,10 @@ def main():
         m=oci.core.models
         for d in domains:
             q=[limits.get_resource_availability("compute",n,t,availability_domain=d).data.available for n in ("standard-a1-core-count","standard-a1-memory-count")]
-            for c,r in CONFIGS:
-                if c>min(2-cpu,q[0]) or r>min(12-ram,q[1]) or storage+50>200: continue
-                report=core.create_compute_capacity_report(m.CreateComputeCapacityReportDetails(compartment_id=t,availability_domain=d,shape_availabilities=[m.CreateCapacityReportShapeAvailabilityDetails(instance_shape="VM.Standard.A1.Flex",instance_shape_config=m.CapacityReportInstanceShapeConfig(ocpus=c,memory_in_gbs=r))])).data
-                if any(a.availability_status=="AVAILABLE" and (a.available_count or 0)>0 for a in report.shape_availabilities):
-                    found.append({"domain":d,"ocpus":c,"ram_gb":r})
+            if TARGET_OCPUS>min(2-cpu,q[0]) or TARGET_RAM_GB>min(12-ram,q[1]) or storage+50>200: continue
+            report=core.create_compute_capacity_report(m.CreateComputeCapacityReportDetails(compartment_id=t,availability_domain=d,shape_availabilities=[m.CreateCapacityReportShapeAvailabilityDetails(instance_shape="VM.Standard.A1.Flex",instance_shape_config=m.CapacityReportInstanceShapeConfig(ocpus=TARGET_OCPUS,memory_in_gbs=TARGET_RAM_GB))])).data
+            if any(a.availability_status=="AVAILABLE" and (a.available_count or 0)>0 for a in report.shape_availabilities):
+                found.append({"domain":d,"ocpus":TARGET_OCPUS,"ram_gb":TARGET_RAM_GB})
         # Fail closed: quota and inventory do not establish billing eligibility.
         # Until an authoritative billing verification is implemented, never email.
         state.update({"retry_after":0,"failures":0,"last_success":time.time(),"last_capacity":found,"eligibility_verified":False})
