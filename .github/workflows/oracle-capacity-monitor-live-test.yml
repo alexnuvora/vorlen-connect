@@ -105,7 +105,7 @@ jobs:
           for d in ds:
               for n in ("standard-a1-core-count","standard-a1-memory-count"):
                   l.get_resource_availability("compute",n,t,availability_domain=d.name)
-              r=c.create_compute_capacity_report(m.CreateComputeCapacityReportDetails(compartment_id=t,availability_domain=d.name,shape_availabilities=[m.CreateCapacityReportShapeAvailabilityDetails(instance_shape="VM.Standard.A1.Flex",instance_shape_config=m.CapacityReportInstanceShapeConfig(ocpus=1,memory_in_gbs=6))])).data
+              r=c.create_compute_capacity_report(m.CreateComputeCapacityReportDetails(compartment_id=t,availability_domain=d.name,shape_availabilities=[m.CreateCapacityReportShapeAvailabilityDetails(instance_shape="VM.Standard.A1.Flex",instance_shape_config=m.CapacityReportInstanceShapeConfig(ocpus=2,memory_in_gbs=12))])).data
               print(d.name.split("-")[-1],[(x.availability_status,x.available_count) for x in r.shape_availabilities])
           print("LIVE_READ_ONLY_CHECK_OK")
           CHECK
