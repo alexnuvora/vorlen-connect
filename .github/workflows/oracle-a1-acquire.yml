@@ -1,23 +1,11 @@
 name: Acquire one London Always Free A1
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/oracle-a1-acquire.yml', 'scripts/oracle-a1-acquire.py']
   pull_request:
     paths: ['.github/workflows/oracle-a1-acquire.yml', 'scripts/oracle-a1-acquire.py', 'scripts/test-oracle-a1-acquire.py']
-  workflow_dispatch:
-  schedule:
-    - cron: '2,7,12,17,22,27,32,37,42,47,52,57 * * * *'
-  workflow_run:
-    workflows: ['Oracle Always Free A1 capacity check']
-    branches: [main]
-    types: [completed]
-
 permissions:
   contents: read
 jobs:
   test:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -26,95 +14,4 @@ jobs:
       - run: |
           python -m pip install --disable-pip-version-check --quiet oci==2.194.0
           python scripts/test-oracle-a1-acquire.py
-  acquire:
-    permissions:
-      contents: read
-      actions: write
-    concurrency:
-      group: acquire-one-london-a1
-      cancel-in-progress: false
-    if: >-
-      github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main' &&
-      (github.event_name != 'workflow_run' ||
-       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event.workflow_run.event)))
-    runs-on: ubuntu-latest
-    timeout-minutes: 32
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Check previous submission is settled
-        id: previous
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # A cancelled launcher might already have sent its request. Fail closed.
-          prefix="repos/$GITHUB_REPOSITORY/actions"
-          workflow="oracle-a1-acquire.yml"
-          attempt="$(gh api "$prefix/runs/$GITHUB_RUN_ID" --jq '.run_attempt')"
-          if [[ "$attempt" != 1 ]]; then
-            echo "::error::Use a fresh run after reconciling the previous attempt."
-            exit 1
-          fi
-          data="$(gh api "$prefix/workflows/$workflow/runs?branch=main&per_page=100")"
-          jq -e '.workflow_runs | type == "array"' <<<"$data" >/dev/null
-          while read -r run; do
-            [[ -n "$run" ]] || continue
-            steps="$(gh api "$prefix/runs/$run/jobs" --jq '[.jobs[].steps[]?]')"
-            if jq -e 'any(.[]; .name == "Submit or reconcile exact-size request" and .started_at != null and .conclusion != "skipped")' <<<"$steps" >/dev/null; then
-              jq -e 'any(.[]; .name == "Safe to attempt again" and .conclusion == "success")' <<<"$steps" >/dev/null || {
-                echo "::error::Previous launch run $run must be reconciled before proceeding."
-                exit 1
-              }
-              # Both wake-up events share a lock and honour the previous safe completion.
-              settled="$(jq -er '[.[] | select(.name == "Safe to attempt again" and .conclusion == "success")][-1].completed_at' <<<"$steps")"
-              elapsed=$(( $(date -u +%s) - $(date -u -d "$settled" +%s) ))
-              if (( elapsed < 300 )); then
-                echo "A verified retry finished less than five minutes ago."
-                echo "due=false" >> "$GITHUB_OUTPUT"
-                exit 0
-              fi
-              break
-            fi
-          done < <(jq -r --argjson current "$GITHUB_RUN_NUMBER" '.workflow_runs[] | select(.run_number < $current) | .id' <<<"$data")
-          echo "due=true" >> "$GITHUB_OUTPUT"
-      - name: Install OCI SDK and check request logic
-        if: steps.previous.outputs.due == 'true'
-        run: |
-          python -m pip install --disable-pip-version-check --quiet oci==2.194.0
-          python scripts/test-oracle-a1-acquire.py
-      - name: Submit or reconcile exact-size request
-        if: steps.previous.outputs.due == 'true'
-        id: launch
-        env:
-          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
-          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
-        run: python scripts/oracle-a1-acquire.py
-      - name: Honour provider backoff
-        if: steps.launch.outputs.state == 'rate_limited'
-        env:
-          DELAY: ${{ steps.launch.outputs.delay }}
-        run: |
-          if (( DELAY > 1200 )); then
-            echo "::error::Provider requested a longer cooldown of ${DELAY}s. Suspend for reconciliation."
-            exit 1
-          fi
-          sleep "$DELAY"
-      - name: Safe to attempt again
-        if: success() && (steps.launch.outputs.state == 'no_capacity' || steps.launch.outputs.state == 'rate_limited')
-        run: echo "No instance was accepted in this run."
-      - name: Stop further launch runs
-        if: always() && (steps.launch.outputs.state == 'accepted' || failure())
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/oracle-a1-acquire.yml/disable"
-      - name: Verify the acquired instance
-        if: always() && steps.launch.outputs.state == 'accepted'
-        env:
-          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
-          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
-        run: python scripts/oracle-a1-acquire.py verify
+# Live acquisition moved to existing Vorlen VM. No GitHub submission job or live triggers.
