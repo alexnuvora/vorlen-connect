@@ -1,0 +1,27 @@
+[Unit]
+Description=One-time London Always Free A1 acquisition
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/oracle-a1-server/armed
+
+[Service]
+Type=oneshot
+User=oracle-a1-server
+Group=oracle-a1-server
+WorkingDirectory=/opt/oracle-a1-server
+ExecStart=/opt/oracle-a1-server/venv/bin/python /opt/oracle-a1-server/oracle-a1-server.py
+LoadCredential=oci-config:/etc/oracle-a1-server/oci-config
+LoadCredential=oci-key:/etc/oracle-a1-server/oci-key
+LoadCredential=resend-key:/etc/oracle-a1-server/resend-key
+StateDirectory=oracle-a1-server
+StateDirectoryMode=0700
+UMask=0077
+Nice=15
+CPUQuota=30%
+MemoryMax=180M
+TasksMax=24
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
