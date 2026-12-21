@@ -1,0 +1,11 @@
+[Unit]
+Description=Wake the single A1 acquisition service five minutes after completion
+
+[Timer]
+OnActiveSec=5min
+OnUnitInactiveSec=5min
+AccuracySec=10s
+Unit=oracle-a1-server.service
+
+[Install]
+WantedBy=timers.target
