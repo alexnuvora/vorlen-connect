@@ -15,7 +15,7 @@ import oci
 
 a = importlib.import_module("oracle-a1-acquire")
 ROOT = Path("/var/lib/oracle-a1-server")
-ARMED = Path("/etc/oracle-a1-server/armed")
+ARMED = Path(os.environ.get("CREDENTIALS_DIRECTORY", "/etc/oracle-a1-server")) / "armed"
 KEY = "oracle-channeldesk-a1-london-20261220"
 FROM = "hello@vorlen.co.uk"
 TO = "alex.nuvora@gmail.com"
@@ -138,7 +138,19 @@ def preflight():
         raise a.Blocked("Insufficient Always Free storage")
     if not any(d.endswith("-" + suffix) for d in ads for suffix in a.DOMAINS):
         raise a.Blocked("Approved domains unavailable")
-    a.provisioning_inputs(cfg, core, instances)
+    compartment, subnet, _, _ = a.provisioning_inputs(cfg, core, instances)
+    limits = a.client(oci.limits.LimitsClient, cfg)
+    eligible = []
+    for suffix in a.DOMAINS:
+        domain = next((d for d in ads if d.endswith("-" + suffix)), None)
+        if not domain or subnet.availability_domain not in (None, domain):
+            continue
+        quotas = [limits.get_resource_availability("compute", n, compartment, availability_domain=domain).data.available
+                  for n in ("standard-a1-core-count", "standard-a1-memory-count")]
+        if all(q is not None and q >= need for q, need in zip(quotas, (a.CPU, a.RAM))):
+            eligible.append(suffix)
+    if not eligible:
+        raise a.Blocked("No approved domain has verified quota")
     if previous_email():
         raise a.Blocked("Previous success email requires reconciliation")
     print("SERVER_READ_ONLY_PREFLIGHT_OK", flush=True)
@@ -157,6 +169,7 @@ def run(root=ROOT, armed=ARMED):
         state = json.loads(state_path.read_text())
         phase = state.get("phase")
         if phase in {"notified", "blocked", "submitting", "notifying"}:
+            atomic(root / "halt", {"phase": phase, "at": stamp()})
             print("HALTED: " + phase + "; no launch", flush=True)
             return
         if phase not in {"ready", "retry", "accepted", "verified"}:
@@ -198,17 +211,20 @@ def run(root=ROOT, armed=ARMED):
                 prior = previous_email()
                 if prior:
                     atomic(state_path, {**state, "phase": "notified", "email_id": prior})
+                    atomic(root / "halt", {"phase": "notified", "at": stamp()})
                     print("SUCCESS_EMAIL_PREVIOUSLY_ACCEPTED", flush=True)
                     return
                 atomic(state_path, {**state, "phase": "notifying"})
                 email_id = send_success(state["domain"], state["verified_at"])
                 atomic(state_path, {**state, "phase": "notified", "email_id": email_id})
+                atomic(root / "halt", {"phase": "notified", "at": stamp()})
                 print("SUCCESS_EMAIL_ACCEPTED", flush=True)
         except Exception as exc:
             # No automatic retry of any ambiguous launch or email.
             latest = json.loads(state_path.read_text())
             atomic(state_path, {**latest, "phase": "blocked", "previous_phase": latest.get("phase"),
                                 "error_type": type(exc).__name__, "at": stamp()})
+            atomic(root / "halt", {"phase": "blocked", "at": stamp()})
             print("BLOCKED: reconciliation required; no further launch", flush=True)
             raise
 
