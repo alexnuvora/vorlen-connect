@@ -31,6 +31,8 @@ def settled(runs):
         jobs = r["jobs"]
         if r["total_count"] != len(jobs):
             raise RuntimeError("Incomplete legacy job history")
+        if not jobs:
+            raise RuntimeError("Missing legacy job records")
         acquire = [j for j in jobs if j["name"] == "acquire"]
         for job in acquire:
             if job["status"] != "completed":
