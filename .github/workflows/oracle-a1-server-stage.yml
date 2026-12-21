@@ -1,0 +1,52 @@
+name: Stage standalone Oracle A1 service (no launches)
+on:
+  pull_request:
+    paths:
+      - 'scripts/oracle-a1-server.py'
+      - 'scripts/test-oracle-a1-server.py'
+      - 'scripts/oracle-a1-server-stage.py'
+      - 'ops/oracle-a1-server/**'
+      - '.github/workflows/oracle-a1-server-stage.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/oracle-a1-server.py'
+      - 'scripts/oracle-a1-server-stage.py'
+      - 'ops/oracle-a1-server/**'
+      - '.github/workflows/oracle-a1-server-stage.yml'
+permissions:
+  contents: read
+concurrency:
+  group: oracle-a1-server-staging
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          python -m pip install --disable-pip-version-check --quiet 'oci==2.194.0'
+          python scripts/test-oracle-a1-acquire.py
+          python scripts/test-oracle-a1-server.py
+          python -m py_compile scripts/oracle-a1-server.py scripts/oracle-a1-server-stage.py
+          bash -n ops/oracle-a1-server/install-standby.sh
+  stage:
+    needs: validate
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install --disable-pip-version-check --quiet 'oci==2.194.0'
+      - name: Attest existing host and stage service in standby
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          ORACLE_MONITOR_RESEND_KEY: ${{ secrets.ORACLE_MONITOR_RESEND_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: python scripts/oracle-a1-server-stage.py
