@@ -34,12 +34,17 @@ test -d "$state"
 test ! -e "$etc/armed"
 test ! -e "$state/state.json"
 test ! -e "$state/halt"
-! systemctl is-active --quiet oracle-a1-server.service
-! systemctl is-active --quiet oracle-a1-server.timer
-! systemctl is-enabled --quiet oracle-a1-server.timer
+test "$(systemctl is-active oracle-a1-server.service)" = inactive
+test "$(systemctl is-active oracle-a1-server.timer)" = inactive
+test "$(systemctl is-enabled oracle-a1-server.timer)" = disabled
 test -z "$(systemctl show oracle-a1-server.service -p DropInPaths --value)"
 test -z "$(systemctl show oracle-a1-server.timer -p DropInPaths --value)"
-! pgrep -f '(^|[ /])oracle-a1-(acquire|server)\\.py([[:space:]]|$)' >/dev/null
+if pgrep -f '(^|[ /])oracle-a1-(acquire|server)\\.py([[:space:]]|$)' >/dev/null; then
+    echo SERVER_OTHER_LAUNCHER_FOUND
+    exit 1
+else
+    test "$?" = 1
+fi
 if grep -R -E -l 'oracle-a1-(acquire|server)\\.py' /etc/cron.d /etc/crontab /var/spool/cron/crontabs /etc/systemd/system --exclude=oracle-a1-server.service --exclude=oracle-a1-server.timer >/dev/null 2>&1; then
     echo SERVER_OTHER_LAUNCHER_FOUND
     exit 1
