@@ -120,7 +120,10 @@ def main():
     runs = gate.snapshot()
     if any(r["status"] != "completed" for r in runs):
         raise a.Blocked("Legacy workflow has active runs")
-    gate.settled(runs)
+    from datetime import datetime, timezone
+    settled_at = gate.settled(runs)
+    if (datetime.now(timezone.utc) - settled_at).total_seconds() < 300:
+        raise a.Blocked("Legacy cooldown incomplete")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         identity = root / "ssh-key"
@@ -136,7 +139,7 @@ def main():
         result = subprocess.run(args, input=remote_script().encode(), stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, timeout=1500)
         lines = result.stdout.decode(errors="replace").splitlines()
-        permitted = re.compile(r"^(?:SERVER_[A-Z_]+(?: (?:retry|notified|blocked))?|STOPPED [A-Za-z0-9_]+ [0-9]*|Verified FREE_TIER subscription, no payment intent or upgrade\\.|Free Tier footprint: [0-9]+ existing A1, [0-9]+ GB boot/block; proposed [0-9]+ GB\\.|Submitting LaunchInstance UK-LONDON-1-AD-[13] VM\\.Standard\\.A1\\.Flex 2 OCPUs 12 GB|AD-[13] launch result: (?:no_capacity|rate_limited|accepted)|SAFE_RETRY (?:no_capacity|rate_limited)|VERIFIED RUNNING channeldesk-a1: VM\\.Standard\\.A1\\.Flex, 2 OCPUs, 12 GB, UK-LONDON-1-AD-[13]|SUCCESS_EMAIL_(?:ACCEPTED|PREVIOUSLY_ACCEPTED)|BLOCKED: reconciliation required; no further launch)$")
+        permitted = re.compile(r"^(?:SERVER_[A-Z_]+(?: (?:retry|notified|blocked))?|STOPPED [A-Za-z0-9_]+ [0-9]*|Verified FREE_TIER subscription, no payment intent or upgrade\.|Free Tier footprint: [0-9]+ existing A1, [0-9]+ GB boot/block; proposed [0-9]+ GB\.|Submitting LaunchInstance UK-LONDON-1-AD-[13] VM\.Standard\.A1\.Flex 2 OCPUs 12 GB|AD-[13] launch result: (?:no_capacity|rate_limited|accepted)|SAFE_RETRY (?:no_capacity|rate_limited)|VERIFIED RUNNING channeldesk-a1: VM\.Standard\.A1\.Flex, 2 OCPUs, 12 GB, UK-LONDON-1-AD-[13]|SUCCESS_EMAIL_(?:ACCEPTED|PREVIOUSLY_ACCEPTED)|BLOCKED: reconciliation required; no further launch)$")
         for line in lines:
             if permitted.fullmatch(line):
                 print(line, flush=True)
