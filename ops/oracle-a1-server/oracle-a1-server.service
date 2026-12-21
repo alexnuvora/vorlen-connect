@@ -3,6 +3,7 @@ Description=One-time London Always Free A1 acquisition
 Wants=network-online.target
 After=network-online.target
 ConditionPathExists=/etc/oracle-a1-server/armed
+ConditionPathExists=!/var/lib/oracle-a1-server/halt
 
 [Service]
 Type=oneshot
@@ -10,6 +11,7 @@ User=oracle-a1-server
 Group=oracle-a1-server
 WorkingDirectory=/opt/oracle-a1-server
 ExecStart=/opt/oracle-a1-server/venv/bin/python /opt/oracle-a1-server/oracle-a1-server.py
+LoadCredential=armed:/etc/oracle-a1-server/armed
 LoadCredential=oci-config:/etc/oracle-a1-server/oci-config
 LoadCredential=oci-key:/etc/oracle-a1-server/oci-key
 LoadCredential=resend-key:/etc/oracle-a1-server/resend-key
