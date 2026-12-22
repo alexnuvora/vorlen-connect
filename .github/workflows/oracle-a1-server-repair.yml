@@ -1,0 +1,68 @@
+name: Repair Oracle A1 service executable permissions
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/oracle-a1-server-repair.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install --quiet 'oci==2.194.0'
+      - name: Repair application permissions only; observe existing timer
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          python - <<'PY'
+          import importlib, os, sys, tempfile, subprocess, re
+          from pathlib import Path
+          sys.path.insert(0,'scripts')
+          stage=importlib.import_module('oracle-a1-server-stage')
+          cfg=stage.a.config()
+          stage.a.free_plan(cfg)
+          host,key=stage.trusted_host(cfg)
+          os.umask(0o077)
+          with tempfile.TemporaryDirectory() as d:
+              p=Path(d)
+              (p/'key').write_text(os.environ['VORLEN_WORKER_SSH_PRIVATE_KEY'].replace('\r','').strip()+'\n')
+              (p/'known').write_text(host+' '+key+'\n')
+              script="""set -eu
+          test "$(systemctl show oracle-a1-server.service -p ExecMainStatus --value)" = 203
+          test "$(systemctl show oracle-a1-server.service -p ActiveState --value)" = failed
+          test ! -e /var/lib/oracle-a1-server/halt
+          test -e /etc/oracle-a1-server/armed
+          python3 -c 'import json; assert json.load(open("/var/lib/oracle-a1-server/state.json"))["phase"] == "ready"'
+          app=/opt/oracle-a1-server
+          test -d "$app/venv"
+          test ! -L "$app/venv"
+          if runuser -u oracle-a1-server -- "$app/venv/bin/python" -c 'import oci'; then
+              echo EXECUTABLE_ALREADY_ACCESSIBLE
+              exit 1
+          fi
+          find "$app/venv" -xdev -type d -user root -exec chmod g+rx {} +
+          find "$app/venv" -xdev -type f -user root -exec chmod g+r {} +
+          find "$app/venv/bin" -xdev -type f -user root -perm /100 -exec chmod g+x {} +
+          find "$app/venv" -xdev -type d -user root -exec chgrp oracle-a1-server {} +
+          find "$app/venv" -xdev -type f -user root -exec chgrp oracle-a1-server {} +
+          runuser -u oracle-a1-server -- "$app/venv/bin/python" -c 'import oci; print("SERVICE_PYTHON_IMPORT_OK")'
+          systemctl show oracle-a1-server.timer -p ActiveState -p SubState -p UnitFileState -p LastTriggerUSec -p NextElapseUSecMonotonic
+          systemctl show oracle-a1-server.service -p ActiveState -p SubState -p Result -p ExecMainStatus -p ExecMainCode -p ConditionResult -p NRestarts
+          test ! -e /etc/oracle-a1-server/armed || echo ARMED_PRESENT
+          test ! -e /var/lib/oracle-a1-server/halt || echo HALT_PRESENT
+          python3 -c 'import json; print("PHASE="+str(json.load(open("/var/lib/oracle-a1-server/state.json"))["phase"]))'
+          journalctl -u oracle-a1-server.service -n 100 --no-pager -o cat
+          """
+              r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','ubuntu@'+host,'sudo -n /bin/bash -s'],input=script,text=True,capture_output=True,timeout=90)
+              for line in r.stdout.splitlines():
+                  if re.fullmatch(r'(?:ActiveState|SubState|UnitFileState|LastTriggerUSec|NextElapseUSecMonotonic|Result|ExecMainStatus|ExecMainCode|ConditionResult|NRestarts)=[A-Za-z0-9 :+_.-]*|PHASE=(?:ready|submitting|accepted|verified|notifying|retry|notified|blocked)|ARMED_PRESENT|HALT_PRESENT|SERVICE_PYTHON_IMPORT_OK|EXECUTABLE_ALREADY_ACCESSIBLE|Verified FREE_TIER subscription, no payment intent or upgrade\.|Submitting LaunchInstance UK-LONDON-1-AD-[13] VM\.Standard\.A1\.Flex 2 OCPUs 12 GB|AD-[13] launch result: (?:no_capacity|rate_limited|accepted)|SAFE_RETRY (?:no_capacity|rate_limited)|VERIFIED RUNNING channeldesk-a1: VM\.Standard\.A1\.Flex, 2 OCPUs, 12 GB, UK-LONDON-1-AD-[13]|SUCCESS_EMAIL_(?:ACCEPTED|PREVIOUSLY_ACCEPTED)|BLOCKED: reconciliation required; no further launch|STOPPED [A-Za-z0-9_]+ [0-9]*',line):
+                      print(line)
+              print('SSH_EXIT',r.returncode)
+              if r.returncode: sys.exit(1)
+          PY
