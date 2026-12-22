@@ -1,0 +1,62 @@
+name: Activate standalone Oracle A1 server
+on:
+  pull_request:
+    paths:
+      - 'scripts/oracle-a1-server-gate.py'
+      - 'scripts/test-oracle-a1-server-gate.py'
+      - 'scripts/oracle-a1-server-activate.py'
+      - '.github/workflows/oracle-a1-server-activate.yml'
+      - '.github/workflows/oracle-a1-acquire.yml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/oracle-a1-server-activate.yml'
+permissions:
+  contents: read
+concurrency:
+  group: oracle-a1-server-cutover
+  cancel-in-progress: false
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          python -m pip install --disable-pip-version-check --quiet 'oci==2.194.0'
+          python scripts/test-oracle-a1-acquire.py
+          python scripts/test-oracle-a1-server.py
+          python scripts/test-oracle-a1-server-gate.py
+          python -m py_compile scripts/oracle-a1-server-gate.py scripts/oracle-a1-server-activate.py
+          python - <<'PY' > /tmp/oracle-activate.sh
+          import sys,importlib
+          sys.path.insert(0,"scripts")
+          print(importlib.import_module("oracle-a1-server-activate").remote_script())
+          PY
+          bash -n /tmp/oracle-activate.sh
+  cutover:
+    needs: validate
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/main' && github.event_name == 'push' && github.run_attempt == 1
+    permissions:
+      contents: read
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install --disable-pip-version-check --quiet 'oci==2.194.0'
+      - name: Disable old GitHub launcher and reconcile all outstanding jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/oracle-a1-server-gate.py
+      - name: Arm existing server timer and verify first live outcome
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: python scripts/oracle-a1-server-activate.py
