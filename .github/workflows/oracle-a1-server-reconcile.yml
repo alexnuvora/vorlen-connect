@@ -47,3 +47,5 @@ jobs:
               print('SSH_EXIT',r.returncode)
               if r.returncode: sys.exit(1)
           PY
+
+# Fresh read-only inspection after executable permissions repair.
