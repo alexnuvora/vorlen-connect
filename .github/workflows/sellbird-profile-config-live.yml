@@ -1,4 +1,4 @@
-name: Configure Vorlen Sellbird targeting and verified readiness
+name: Configure Vorlen Sellbird targeting with dedicated home validation
 on:
   push:
     branches: [ops/sellbird-capacity-preflight]
