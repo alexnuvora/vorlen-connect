@@ -27,7 +27,7 @@ async def main():
         cfg['product']=p['product']
         cfg['icp']=p['icp']
         cfg['persona']['tone']='Natural UK English, respectful, brief, concrete evidence, no hype or religious/holiday language'
-        cfg['writer'].update(require_tip=True,site_facts=True,humanizer=False,email_rules=str(h.skills_dir/'vorlen_email_rules.md'))
+        cfg.setdefault('writer',{}).update(require_tip=True,site_facts=True,humanizer=False,email_rules=str(h.skills_dir/'vorlen_email_rules.md'))
         cfg['channels']['email'].update(min_write_score=p['min_score'],per_inbox_daily_cap=5)
         cfg['channels']['email'].setdefault('warmup',{})['dkim_selector']='s1-ionos'
         # Safeguards, sender, auto-followups and caps are deliberately preserved.
