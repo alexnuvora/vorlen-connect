@@ -59,18 +59,7 @@ jobs:
           }
           for k,v in checks.items(): print(k+'='+str(int(bool(re.search(v,s,re.I)))))
           for line in s.splitlines():
-              # Only package names from pip's standard dependency error.
-              m=re.search(r'No matching distribution found for ([A-Za-z0-9_.-]{1,80})(?:[<>=!~].*)?                  r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','ubuntu@'+host,'/bin/bash -s'],input=script,text=True,capture_output=True,timeout=60)
-                  pattern=r'(?:[A-Z_]+=\d+|MISSING_PACKAGE=[A-Za-z0-9_.-]{1,80})'
-                  rows=[line for line in r.stdout.splitlines() if re.fullmatch(pattern,line)]
-                  for line in rows: print(line,flush=True)
-                  print('SSH_EXIT='+str(r.returncode))
-                  if r.returncode or len(rows)<10: sys.exit(1)
-          except Exception as exc:
-              print('PREFLIGHT_STOPPED',type(exc).__name__,getattr(exc,'status',''))
-              sys.exit(1)
-          PY
-,line.strip())
+              m=re.search(r'No matching distribution found for ([A-Za-z0-9_.-]{1,80})(?:[<>=!~].*)?$',line.strip())
               if m: print('MISSING_PACKAGE='+m.group(1))
               m=re.search(r'Status: ([0-9]+)/(?:[A-Z]+)',line)
               if m: print('INSTALL_EXIT_STATUS='+m.group(1))
@@ -80,11 +69,11 @@ jobs:
           REMOTE
           """
                   r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','ubuntu@'+host,'/bin/bash -s'],input=script,text=True,capture_output=True,timeout=60)
-                  pattern=r'(?:[A-Z]+_MIB=\d+|PROCESS_GROUP=[a-z0-9.-]+ RSS_MIB=\d+ COUNT=\d+|SERVICE=[a-z0-9.-]+ ACTIVE=[01])'
+                  pattern=r'(?:[A-Z_]+=\d+|MISSING_PACKAGE=[A-Za-z0-9_.-]{1,80})'
                   rows=[line for line in r.stdout.splitlines() if re.fullmatch(pattern,line)]
                   for line in rows: print(line,flush=True)
                   print('SSH_EXIT='+str(r.returncode))
-                  if r.returncode or len(rows)<19: sys.exit(1)
+                  if r.returncode or len(rows)<10: sys.exit(1)
           except Exception as exc:
               print('PREFLIGHT_STOPPED',type(exc).__name__,getattr(exc,'status',''))
               sys.exit(1)
