@@ -1,4 +1,4 @@
-name: Enable narrow Sellbird supplier applications with safe stage diagnostics
+name: Enable narrow Sellbird supplier applications with bounded smoke verification
 on:
   push:
     branches: [ops/sellbird-capacity-preflight]
