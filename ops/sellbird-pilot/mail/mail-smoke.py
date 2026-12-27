@@ -1,0 +1,25 @@
+import json,pathlib,time,urllib.request,urllib.error,uuid
+ROOT=pathlib.Path('/var/lib/vorlen-sellbird-pilot')
+def request(port,path,token=None,body=None):
+    h={} if token is None else {'Authorization':'Bearer '+token}
+    if body is not None:h['Content-Type']='application/json'
+    r=urllib.request.Request(f'http://127.0.0.1:{port}/api/vorlen-dot'+path,headers=h,data=None if body is None else json.dumps(body).encode())
+    try:
+        with urllib.request.urlopen(r,timeout=7) as p:return p.status,json.loads(p.read())
+    except urllib.error.HTTPError as e:return e.code,{}
+for name,port in [('recruitment',15555),('digital',15556)]:
+    for _ in range(100):
+        try:
+            if request(port,'/mail-health')[0]==401:break
+        except OSError:pass
+        time.sleep(.1)
+    else:raise RuntimeError('unavailable')
+    token=(ROOT/name/'data/agent-token').read_text().strip()
+    status,health=request(port,'/mail-health',token)
+    assert status==200 and health['ready'] and health['approval_required'] and not health['autopilot'] and health['shared_daily_cap']==5
+    assert request(port,'/mail-queue',token,{'request_id':str(uuid.uuid4()),'recipient':'outside@example.invalid','subject':'Sellbird connection test','body':'This is an internal test of Vorlen’s Sellbird email connection. No client action is required.','basis':'internal_test','evidence_ref':'Synthetic invalid smoke test'})[0]==422
+    assert request(port,'/mail-approve',token,{'item_id':'0'*12,'digest':'0'*64})[0]==409
+    status,h=request(port,'/health',token)
+    assert status==200 and h['ready'] and h['mode']=='approval_only' and not h['model_api_calls']
+    print(name.upper()+'_NATIVE_APPROVAL_MAIL_READY=1')
+print('NO_EMAIL_SENT_IN_SMOKE=1')
