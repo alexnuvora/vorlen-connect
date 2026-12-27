@@ -1,0 +1,51 @@
+name: Attest existing host for private restricted connection
+on:
+  push:
+    branches: [ops/sellbird-capacity-preflight]
+    paths: [.github/workflows/oracle-sellbird-host-envelope.yml]
+permissions:
+  contents: read
+jobs:
+  attest:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/ops/sellbird-capacity-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install --quiet 'oci==2.194.0'
+      - name: Attest exact existing host, encrypt metadata to dedicated public key
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+        run: |
+          umask 077
+          cat > /tmp/sellbird-envelope.pub <<'PEM'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEApJNY2qY8tRGEPgNVIOy3
+          EAJtNsJlHgc9MyZYLdLUsToAWIKRA7ySJhLQw6+hP8elux5w4J0s4K0KN8thfTkX
+          5gcLT3KJIqC7nKi1TXF1xBIWu1oCLX6jIxd+PUXE22PWLLId4WyZUJrm2PYRuMFr
+          A1CidknSKyY0ezUbJ4pF753aX64iGpulVuzE3UthvbbX7RlvBPZ3v2Ut3Rft7kNf
+          +pJ2na/pmMZh8u88K1ec26/Eqa9iqVLpn65mbh9Tu6Bg8AyF+LG2D7QVM2BtgEYW
+          dg0Q+mqG3sjaKDVz10B4ZOh1ssD3/08TJYVPrgSuCPOX6f8dGe0Qoqun7Lnyvl7K
+          e7FctAYX3OW6tndoS7OZg64jPj8dBCE4EH8JhUZ/JDDPqkeA5yqNkdF2IeSyMOEt
+          xv/stFqdayaLFK8qIC9zr6pPR6JDK4hCvqpDzApbY8OEwok17aj1lE3+iRh/Ik2Q
+          JfqDHmeULa3csG8CoL4J3DzIsOPaWxH2oJrScMrP5zplAgMBAAE=
+          -----END PUBLIC KEY-----
+          PEM
+          python - <<'PY'
+          import base64, importlib, json, subprocess, sys
+          try:
+              sys.path.insert(0,'scripts')
+              stage=importlib.import_module('oracle-a1-server-stage')
+              cfg=stage.a.config()
+              stage.a.free_plan(cfg)
+              host,key=stage.trusted_host(cfg)
+              result=subprocess.run(['openssl','pkeyutl','-encrypt','-pubin','-inkey','/tmp/sellbird-envelope.pub','-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256'],input=json.dumps({'host':host,'key':key}).encode(),capture_output=True,check=True)
+              print('HOST_ENVELOPE='+base64.b64encode(result.stdout).decode())
+          except Exception as exc:
+              print('ATTESTATION_STOPPED='+type(exc).__name__)
+              sys.exit(1)
+          PY
+          rm -f /tmp/sellbird-envelope.pub
