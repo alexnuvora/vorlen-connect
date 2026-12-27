@@ -8,7 +8,7 @@ permissions:
 jobs:
   inspect:
     if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/ops/sellbird-capacity-preflight'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -22,7 +22,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548
         with:
-          python-version: '3.14.4'
+          python-version: '3.14'
       - run: |
           test "$(git -C sellbird-upstream rev-parse HEAD)" = "8c743f1c475f61f7b2c04e50501cf6938a126ed6"
           python -c 'import sys; assert sys.version_info[:2] == (3,14)'
