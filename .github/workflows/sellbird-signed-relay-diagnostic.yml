@@ -1,0 +1,82 @@
+name: Diagnose actual authenticated private relay request
+on:
+  push:
+    branches: [ops/sellbird-capacity-preflight]
+    paths: [.github/workflows/sellbird-signed-relay-diagnostic.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/ops/sellbird-capacity-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install --quiet 'oci==2.194.0'
+      - name: Test dedicated signed empty poll without exposing secrets
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          python - <<'PY'
+          import importlib, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          try:
+              sys.path.insert(0, 'scripts')
+              stage = importlib.import_module('oracle-a1-server-stage')
+              cfg = stage.a.config()
+              stage.a.free_plan(cfg)
+              host, key = stage.trusted_host(cfg)
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory() as d:
+                  p=Path(d)
+                  (p/'key').write_text(os.environ.pop('VORLEN_WORKER_SSH_PRIVATE_KEY').replace('\r','').strip()+'\n')
+                  (p/'known').write_text(host+' '+key+'\n')
+                  script = """set -eu
+          sudo -n -u vorlen-sellbird-pilot /usr/bin/python3 - <<'REMOTE'
+          import os,base64,json,subprocess,tempfile,time,uuid,urllib.request,urllib.error
+          root='/var/lib/vorlen-sellbird-pilot'
+          host='https://sellbird-relay.vorlen-tools.workers.dev/poll'
+          print('PROXY_CONFIGURED='+str(int(bool(urllib.request.getproxies()))))
+          now=str(int(time.time()))
+          nonce=uuid.uuid4().hex
+          body=b'{}'
+          msg=('POST\\n/poll\\n'+now+'\\n'+nonce+'\\n').encode()+body
+          with tempfile.NamedTemporaryFile() as f:
+              f.write(msg);f.flush()
+              result=subprocess.run(['/usr/bin/openssl','pkeyutl','-sign','-rawin','-inkey',root+'/relay-signing.pem','-in',f.name],capture_output=True,check=True,timeout=8)
+          sig=base64.b64encode(result.stdout).decode()
+          for label,headers in [('UNSIGNED',{'Content-Type':'application/json'}),('SIGNED',{'Content-Type':'application/json','X-SB-TS':now,'X-SB-Nonce':nonce,'X-SB-Signature':sig})]:
+              try:
+                  req=urllib.request.Request(host,method='POST',headers=headers,data=body)
+                  with urllib.request.urlopen(req,timeout=15) as r:
+                      print(label+'_HTTP='+str(r.status))
+                      if label=='SIGNED' and r.status==200:
+                          d=json.loads(r.read(8192))
+                          print('SIGNED_IDLE='+str(int(d.get('job') is None)))
+              except urllib.error.HTTPError as e:
+                  print(label+'_HTTP='+str(e.code))
+                  print(label+'_CF_RAY='+str(int(bool(e.headers.get('cf-ray')))))
+                  print(label+'_SERVER_CLOUDFLARE='+str(int('cloudflare' in (e.headers.get('server') or '').lower())))
+                  print(label+'_VIA_HEADER='+str(int(bool(e.headers.get('via')))))
+                  print(label+'_CONTENT_HTML='+str(int('html' in (e.headers.get('content-type') or '').lower())))
+                  b=e.read(16384).decode(errors='replace').lower()
+                  for k,needle in [('ACCESS_DENIED','access denied'),('FORBIDDEN','forbidden'),('IP_BANNED','ip address has been banned'),('PROXY','proxy'),('POLICY','policy'),('CLOUDFLARE','cloudflare'),('BOT','bot'),('BLOCKED','blocked'),('ERROR_1020','1020'),('ERROR_1009','1009'),('ERROR_1010','1010'),('ERROR_1015','1015'),('FIREWALL','firewall'),('NOT_ALLOWED','not allowed'),('URL_UNAUTHORIZED','unauthorized')]:
+                      if needle in b: print(label+'_'+k+'=1')
+              except urllib.error.URLError as e: print(label+'_URLERROR='+type(e.reason).__name__)
+              except Exception as e: print(label+'_ERROR='+type(e).__name__)
+          REMOTE
+          """
+                  r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','ubuntu@'+host,'/bin/bash -s'],input=script,text=True,capture_output=True,timeout=60)
+                  pattern=r'[A-Z0-9_]+=[A-Za-z0-9_]+'
+                  rows=[line for line in r.stdout.splitlines() if re.fullmatch(pattern,line)]
+                  for line in rows: print(line,flush=True)
+                  print('SSH_EXIT='+str(r.returncode))
+                  if r.returncode or len(rows)<3: sys.exit(1)
+          except Exception as exc:
+              print('PREFLIGHT_STOPPED',type(exc).__name__,getattr(exc,'status',''))
+              sys.exit(1)
+          PY
