@@ -1,4 +1,4 @@
-name: Configure Vorlen Sellbird targeting with dedicated home validation
+name: Configure Vorlen Sellbird targeting with optional writer settings
 on:
   push:
     branches: [ops/sellbird-capacity-preflight]
