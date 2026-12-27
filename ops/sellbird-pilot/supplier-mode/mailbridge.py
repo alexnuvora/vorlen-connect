@@ -1,5 +1,5 @@
 """Native Outbox queue; approved-only mail, no credentials or sending in dashboard."""
-import hashlib, json, re, sqlite3, stat, time, uuid
+import asyncio, hashlib, json, re, sqlite3, stat, time, uuid
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -115,17 +115,30 @@ async def queue(data:Queue):
         conn.execute('INSERT INTO vorlen_mail_review VALUES(?,?,?,?,?,?,?,?)',(identifier,item,d,data.basis,data.evidence_ref,int(time.time()),data.in_reply_to,workspace))
         conn.commit()
     return {'item_id':item,'digest':d,'status':'pending_review','created':True}
+def _approve_transaction(h,data):
+    # Invalid, stale or altered approvals never need a write lock.
+    sql = 'SELECT m.*,o.to_email,o.subject,o.body,o.status FROM vorlen_mail_review m JOIN outbox o ON m.item_id=o.id WHERE m.item_id=?'
+    def validate(row):
+        if not row or not row_valid(dict(row)) or row['digest']!=data.digest:raise HTTPException(409,'Draft changed or missing; review again')
+        if row['status']!='pending_review':raise HTTPException(409,'Draft is no longer pending')
+    try:
+        with closing(sqlite3.connect(Path(h.db_path).resolve().as_uri()+'?mode=ro',uri=True,timeout=15)) as conn:
+            conn.row_factory=sqlite3.Row
+            validate(conn.execute(sql,(data.item_id,)).fetchone())
+        # A valid candidate still needs atomic exact checks under a write lock.
+        with closing(db(h.db_path)) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            validate(conn.execute(sql,(data.item_id,)).fetchone())
+            changed=conn.execute("UPDATE outbox SET status='approved',approved_by='you',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending_review'",(data.item_id,)).rowcount
+            if changed!=1:raise HTTPException(409,'Draft is no longer pending')
+            conn.commit()
+    except sqlite3.OperationalError:
+        raise HTTPException(503,'Approval store temporarily unavailable; verify status before retrying')
+    return {'item_id':data.item_id,'status':'approved'}
 @router.post('/mail-approve')
 async def approve(data:Approve):
     h,c=ctx()
-    with closing(db(h.db_path)) as conn:
-        conn.execute('BEGIN IMMEDIATE')
-        row=conn.execute('SELECT m.*,o.to_email,o.subject,o.body,o.status FROM vorlen_mail_review m JOIN outbox o ON m.item_id=o.id WHERE m.item_id=?',(data.item_id,)).fetchone()
-        if not row or not row_valid(dict(row)) or row['digest']!=data.digest:raise HTTPException(409,'Draft changed or missing; review again')
-        if row['status']!='pending_review':raise HTTPException(409,'Draft is no longer pending')
-        conn.execute("UPDATE outbox SET status='approved',approved_by='you',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending_review'",(data.item_id,))
-        conn.commit()
-    return {'item_id':data.item_id,'status':'approved'}
+    return await asyncio.to_thread(_approve_transaction,h,data)
 @router.post('/mail-status')
 async def status(data:Stat):
     h,c=ctx();row=read_row(h,data.item_id)
