@@ -1,0 +1,68 @@
+name: Diagnose private signed relay connectivity
+on:
+  push:
+    branches: [ops/sellbird-capacity-preflight]
+    paths: [.github/workflows/sellbird-relay-diagnostic.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/ops/sellbird-capacity-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          python -m pip install --quiet 'oci==2.194.0'
+          curl -sS --max-time 15 -o /dev/null -w 'RUNNER_UNSIGNED_HTTP=%{http_code}\n' -H 'Content-Type: application/json' -d '{}' https://sellbird-relay.vorlen-tools.workers.dev/poll || true
+      - name: Check only relay DNS, TLS and unsigned response status
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          python - <<'PY'
+          import importlib, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          try:
+              sys.path.insert(0, 'scripts')
+              stage = importlib.import_module('oracle-a1-server-stage')
+              cfg = stage.a.config()
+              stage.a.free_plan(cfg)
+              host, key = stage.trusted_host(cfg)
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory() as d:
+                  p=Path(d)
+                  (p/'key').write_text(os.environ.pop('VORLEN_WORKER_SSH_PRIVATE_KEY').replace('\r','').strip()+'\n')
+                  (p/'known').write_text(host+' '+key+'\n')
+                  script = """set -eu
+          python3 - <<'REMOTE'
+          import socket,ssl,urllib.request,urllib.error
+          host='sellbird-relay.vorlen-tools.workers.dev'
+          try: socket.getaddrinfo(host,443);print('DNS_OK=1')
+          except OSError as e: print('DNS_OK=0');print('DNS_ERROR='+type(e).__name__)
+          for method,path in [('GET','/poll'),('POST','/poll')]:
+              try:
+                  req=urllib.request.Request('https://'+host+path,method=method,data=b'{}' if method=='POST' else None,headers={'Content-Type':'application/json'})
+                  with urllib.request.urlopen(req,timeout=12) as resp: print('ORACLE_'+method+'_HTTP='+str(resp.status))
+              except urllib.error.HTTPError as e:
+                  print('ORACLE_'+method+'_HTTP='+str(e.code))
+                  b=e.read(8192).decode(errors='replace').lower()
+                  for k,needle in [('CF_1101','1101'),('CF_1102','1102'),('CF_1016','1016'),('CF_1033','1033'),('CF_1003','1003'),('CF_429','rate limit'),('CF_ACCESS','cloudflare access'),('AUTH_DENIED','unauthorized')]:
+                      if needle in b:print(k+'=1')
+              except urllib.error.URLError as e: print('ORACLE_'+method+'_URLERROR='+type(e.reason).__name__)
+              except Exception as e: print('ORACLE_'+method+'_ERROR='+type(e).__name__)
+          REMOTE
+          """
+                  r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','ubuntu@'+host,'/bin/bash -s'],input=script,text=True,capture_output=True,timeout=60)
+                  pattern=r'[A-Z0-9_]+=[A-Za-z0-9_]+'
+                  rows=[line for line in r.stdout.splitlines() if re.fullmatch(pattern,line)]
+                  for line in rows: print(line,flush=True)
+                  print('SSH_EXIT='+str(r.returncode))
+                  if r.returncode or len(rows)<3: sys.exit(1)
+          except Exception as exc:
+              print('PREFLIGHT_STOPPED',type(exc).__name__,getattr(exc,'status',''))
+              sys.exit(1)
+          PY
