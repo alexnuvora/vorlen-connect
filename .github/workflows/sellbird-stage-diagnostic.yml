@@ -1,0 +1,91 @@
+name: Diagnose isolated Sellbird dependency stage (read only)
+on:
+  push:
+    branches: [ops/sellbird-capacity-preflight]
+    paths: [.github/workflows/sellbird-stage-diagnostic.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/ops/sellbird-capacity-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install --quiet 'oci==2.194.0'
+      - name: Classify isolated installation error without revealing log data
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          python - <<'PY'
+          import importlib, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          try:
+              sys.path.insert(0, 'scripts')
+              stage = importlib.import_module('oracle-a1-server-stage')
+              cfg = stage.a.config()
+              stage.a.free_plan(cfg)
+              host, key = stage.trusted_host(cfg)
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory() as d:
+                  p=Path(d)
+                  (p/'key').write_text(os.environ.pop('VORLEN_WORKER_SSH_PRIVATE_KEY').replace('\r','').strip()+'\n')
+                  (p/'known').write_text(host+' '+key+'\n')
+                  script = """set -eu
+          sudo -n python3 - <<'REMOTE'
+          import pathlib,re,subprocess
+          root=pathlib.Path('/var/lib/vorlen-sellbird-pilot')
+          p=root/'install-private.log'
+          if not p.is_file(): print('INSTALL_LOG_MISSING=1');raise SystemExit(1)
+          s=p.read_text(errors='replace')
+          checks={
+              'ENSUREPIP_UNAVAILABLE':r'ensurepip is not available|No module named ensurepip',
+              'PIP_MISSING':r'No module named pip',
+              'PACKAGE_NOT_FOUND':r'No matching distribution found|Could not find a version that satisfies',
+              'DEPENDENCY_CONFLICT':r'ResolutionImpossible|conflicting dependencies',
+              'NETWORK_FAILURE':r'Temporary failure in name resolution|Network is unreachable|ConnectionError|Failed to establish a new connection|Connection refused|ReadTimeout|timed out',
+              'TLS_FAILURE':r'CERTIFICATE_VERIFY_FAILED|SSLError',
+              'MEMORY_FAILURE':r'Killed|OOM|out of memory|memory limit',
+              'PERMISSION_FAILURE':r'Permission denied|Operation not permitted',
+              'SYSTEMD_FAILURE':r'Failed to start transient service|Failed to resolve user|Failed to start unit|Invalid argument|Failed to set up',
+              'BUILD_FAILURE':r'Failed building wheel|subprocess-exited-with-error|Getting requirements to build wheel did not run successfully',
+              'PYTHON_VERSION_FAILURE':r'Requires-Python|requires a different Python|unsupported Python',
+              'NO_SPACE':r'No space left on device'
+          }
+          for k,v in checks.items(): print(k+'='+str(int(bool(re.search(v,s,re.I)))))
+          for line in s.splitlines():
+              # Only package names from pip's standard dependency error.
+              m=re.search(r'No matching distribution found for ([A-Za-z0-9_.-]{1,80})(?:[<>=!~].*)?                  r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','ubuntu@'+host,'/bin/bash -s'],input=script,text=True,capture_output=True,timeout=60)
+                  pattern=r'(?:[A-Z_]+=\d+|MISSING_PACKAGE=[A-Za-z0-9_.-]{1,80})'
+                  rows=[line for line in r.stdout.splitlines() if re.fullmatch(pattern,line)]
+                  for line in rows: print(line,flush=True)
+                  print('SSH_EXIT='+str(r.returncode))
+                  if r.returncode or len(rows)<10: sys.exit(1)
+          except Exception as exc:
+              print('PREFLIGHT_STOPPED',type(exc).__name__,getattr(exc,'status',''))
+              sys.exit(1)
+          PY
+,line.strip())
+              if m: print('MISSING_PACKAGE='+m.group(1))
+              m=re.search(r'Status: ([0-9]+)/(?:[A-Z]+)',line)
+              if m: print('INSTALL_EXIT_STATUS='+m.group(1))
+          for name,rel in [('VENV_PYTHON','venv/bin/python'),('SOURCE','source/pyproject.toml'),('BRIDGE','bridge/pyproject.toml'),('SELLBIRD_CLI','venv/bin/sellbird')]:
+              print(name+'_PRESENT='+str(int((root/rel).exists())))
+          print('CAPACITY_TIMER_ACTIVE='+str(int(subprocess.run(['systemctl','is-active','--quiet','oracle-a1-server.timer']).returncode==0)))
+          REMOTE
+          """
+                  r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','ubuntu@'+host,'/bin/bash -s'],input=script,text=True,capture_output=True,timeout=60)
+                  pattern=r'(?:[A-Z]+_MIB=\d+|PROCESS_GROUP=[a-z0-9.-]+ RSS_MIB=\d+ COUNT=\d+|SERVICE=[a-z0-9.-]+ ACTIVE=[01])'
+                  rows=[line for line in r.stdout.splitlines() if re.fullmatch(pattern,line)]
+                  for line in rows: print(line,flush=True)
+                  print('SSH_EXIT='+str(r.returncode))
+                  if r.returncode or len(rows)<19: sys.exit(1)
+          except Exception as exc:
+              print('PREFLIGHT_STOPPED',type(exc).__name__,getattr(exc,'status',''))
+              sys.exit(1)
+          PY
