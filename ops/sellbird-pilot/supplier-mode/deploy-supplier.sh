@@ -17,7 +17,11 @@ test -f "$WORKER"
 test "$(sha256sum "$PKG/mailbridge.py" | cut -d' ' -f1)" = "a928bac9d89e18acdad38737374e3f159913cadc057326e0b25c08f5c11e8a7f"
 test "$(sha256sum "$WORKER" | cut -d' ' -f1)" = "6e1ceb987d912d2ff0ba377e44fddee866c239f77749cf64791bbaed836589e9"
 "$PY" -m py_compile "$D/mailbridge.py" "$D/mail-worker.py" "$D/mail-smoke.py"
-BACKUP="$ROOT/supplier-mode-backup-20261227"
+PREV="$ROOT/supplier-mode-backup-20261227"
+# Only retry after the previous copy and verified original live files exist.
+test -f "$PREV/mailbridge.py" && cmp -s "$PREV/mailbridge.py" "$PKG/mailbridge.py"
+test -f "$PREV/mail-worker.py" && cmp -s "$PREV/mail-worker.py" "$WORKER"
+BACKUP="$ROOT/supplier-mode-backup-20261227-retry1"
 test ! -e "$BACKUP"
 install -d -m0700 "$BACKUP"
 cp -p "$PKG/mailbridge.py" "$BACKUP/mailbridge.py"
@@ -29,8 +33,10 @@ rollback() {
   install -m0755 "$BACKUP/mail-worker.py" "$WORKER"
   systemctl restart vorlen-sellbird-recruitment.service vorlen-sellbird-digital.service || true
   systemctl start vorlen-sellbird-mail.timer vorlen-sellbird-relay.timer || true
+  echo "SUPPLIER_FAILED_STAGE=$STAGE"
   echo SUPPLIER_STOPPED=ROLLED_BACK
 }
+STAGE=STOP_TIMERS
 trap rollback ERR
 systemctl stop vorlen-sellbird-mail.timer vorlen-sellbird-relay.timer
 for i in {1..40}; do
@@ -38,6 +44,7 @@ for i in {1..40}; do
   sleep 2
 done
 if systemctl is-active --quiet vorlen-sellbird-mail.service || systemctl is-active --quiet vorlen-sellbird-relay.service; then rollback; exit 1; fi
+STAGE=QUEUE_CHECK
 "$PY" - "$ROOT" <<'PY'
 import pathlib,sqlite3,sys
 root=pathlib.Path(sys.argv[1])
@@ -45,11 +52,16 @@ for name in ('recruitment','digital'):
     with sqlite3.connect(root/name/'data/sellbird.db') as con:
         assert con.execute("SELECT COUNT(*) FROM outbox WHERE status IN ('approved','sending')").fetchone()[0]==0
 PY
+STAGE=INSTALL
 install -m0644 "$D/mailbridge.py" "$PKG/mailbridge.py"
 install -m0755 "$D/mail-worker.py" "$WORKER"
+STAGE=DASHBOARD_RESTART
 systemctl restart vorlen-sellbird-recruitment.service vorlen-sellbird-digital.service
+STAGE=MAIL_HANDSHAKE
 systemctl start vorlen-sellbird-mail.service
+STAGE=SMOKE
 "$PY" "$D/mail-smoke.py"
+STAGE=POLICY_CHECK
 "$PY" - "$ROOT" <<'PY'
 import pathlib,sqlite3,sys
 root=pathlib.Path(sys.argv[1])
@@ -60,9 +72,11 @@ for name in ('recruitment','digital'):
         assert con.execute("SELECT COUNT(*) FROM vorlen_mail_review WHERE basis='supplier_application'").fetchone()[0]==0
 print('SUPPLIER_MODE_NARROW_POLICY=1')
 PY
-test "$(memory)" -ge 230
+STAGE=MEMORY
+ test "$(memory)" -ge 230
 systemctl is-active --quiet oracle-a1-server.timer
 systemctl is-active --quiet vorlen-sellbird-private-tunnel.service
+STAGE=RESUME_TIMERS
 systemctl start vorlen-sellbird-mail.timer vorlen-sellbird-relay.timer
 systemctl is-active --quiet vorlen-sellbird-mail.timer
 systemctl is-active --quiet vorlen-sellbird-relay.timer
