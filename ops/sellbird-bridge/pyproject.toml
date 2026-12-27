@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "vorlen-dot-sellbird-bridge"
+version = "0.1.0"
+description = "Draft-only external research and writing bridge for Sellbird 0.5"
+requires-python = ">=3.11"
+dependencies = ["sellbird==0.5.0"]
+[project.entry-points."sellbird.extensions"]
+vorlen_dot_bridge = "vorlen_dot_bridge:install"
+[tool.setuptools.packages.find]
+include = ["vorlen_dot_bridge*"]
