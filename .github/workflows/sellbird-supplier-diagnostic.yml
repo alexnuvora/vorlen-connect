@@ -1,4 +1,4 @@
-name: Diagnose Sellbird supplier rollback
+name: Diagnose underlying digital approval database
 on:
   push:
     branches: [ops/sellbird-capacity-preflight]
