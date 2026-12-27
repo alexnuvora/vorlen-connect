@@ -1,4 +1,4 @@
-name: Enable narrow Sellbird supplier applications with bounded smoke verification
+name: Enable narrow Sellbird supplier applications with guarded read-before-write approvals
 on:
   push:
     branches: [ops/sellbird-capacity-preflight]
