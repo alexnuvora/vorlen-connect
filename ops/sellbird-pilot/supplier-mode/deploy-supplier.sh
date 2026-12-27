@@ -21,7 +21,10 @@ PREV="$ROOT/supplier-mode-backup-20261227"
 # Only retry after the previous copy and verified original live files exist.
 test -f "$PREV/mailbridge.py" && cmp -s "$PREV/mailbridge.py" "$PKG/mailbridge.py"
 test -f "$PREV/mail-worker.py" && cmp -s "$PREV/mail-worker.py" "$WORKER"
-BACKUP="$ROOT/supplier-mode-backup-20261227-retry1"
+PREV2="$ROOT/supplier-mode-backup-20261227-retry1"
+cmp -s "$PREV2/mailbridge.py" "$PKG/mailbridge.py"
+cmp -s "$PREV2/mail-worker.py" "$WORKER"
+BACKUP="$ROOT/supplier-mode-backup-20261227-retry2"
 test ! -e "$BACKUP"
 install -d -m0700 "$BACKUP"
 cp -p "$PKG/mailbridge.py" "$BACKUP/mailbridge.py"
@@ -45,7 +48,7 @@ for i in {1..40}; do
 done
 if systemctl is-active --quiet vorlen-sellbird-mail.service || systemctl is-active --quiet vorlen-sellbird-relay.service; then rollback; exit 1; fi
 STAGE=QUEUE_CHECK
-"$PY" - "$ROOT" <<'PY'
+runuser -u vorlen-sellbird-pilot -- "$PY" - "$ROOT" <<'PY'
 import pathlib,sqlite3,sys
 root=pathlib.Path(sys.argv[1])
 for name in ('recruitment','digital'):
