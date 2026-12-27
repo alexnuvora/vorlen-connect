@@ -1,4 +1,4 @@
-name: Activate bounded private Sellbird and signed relay
+name: Activate private Sellbird with documented Cloudflare API client identity
 on:
   push:
     branches: [ops/sellbird-capacity-preflight]
@@ -17,7 +17,7 @@ jobs:
       - run: |
           tar -cf payload.tar -C ops/sellbird-pilot activate-relay.sh activate.py relay.py
           python -m pip install --quiet 'oci==2.194.0'
-      - name: Activate tested loopback profiles and signed private relay
+      - name: Verify unsigned rejection and signed preflight; activate bounded services
         env:
           VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
           VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
