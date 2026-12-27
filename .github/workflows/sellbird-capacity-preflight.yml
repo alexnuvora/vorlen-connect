@@ -1,0 +1,71 @@
+name: Sellbird capacity preflight (read only)
+on:
+  push:
+    branches: [ops/sellbird-capacity-preflight]
+    paths: [.github/workflows/sellbird-capacity-preflight.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/ops/sellbird-capacity-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install --quiet 'oci==2.194.0'
+      - name: Inspect spare resources on the attested existing VM
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          python - <<'PY'
+          import importlib, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          try:
+              sys.path.insert(0, 'scripts')
+              stage = importlib.import_module('oracle-a1-server-stage')
+              cfg = stage.a.config()
+              stage.a.free_plan(cfg)
+              host, key = stage.trusted_host(cfg)
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory() as d:
+                  p=Path(d)
+                  (p/'key').write_text(os.environ.pop('VORLEN_WORKER_SSH_PRIVATE_KEY').replace('\r','').strip()+'\n')
+                  (p/'known').write_text(host+' '+key+'\n')
+                  script = """set -eu
+          python3 - <<'REMOTE'
+          import os, platform, shutil, sys, importlib.util, socket, subprocess
+          mem={}
+          for line in open('/proc/meminfo'):
+              k,v=line.split(':',1);mem[k]=int(v.split()[0]) if v.strip().split()[0].isdigit() else 0
+          print('MEM_TOTAL_MIB='+str(mem['MemTotal']//1024))
+          print('MEM_AVAILABLE_MIB='+str(mem['MemAvailable']//1024))
+          print('SWAP_TOTAL_MIB='+str(mem['SwapTotal']//1024))
+          print('SWAP_FREE_MIB='+str(mem['SwapFree']//1024))
+          print('ROOT_FREE_MIB='+str(shutil.disk_usage('/').free//(1024*1024)))
+          print('CPU_COUNT='+str(os.cpu_count() or 0))
+          print('LOAD_1M='+str(round(os.getloadavg()[0],2)))
+          print('PYTHON='+'.'.join(map(str,sys.version_info[:3])))
+          print('ARCH='+platform.machine())
+          print('VENV_MODULE='+str(int(importlib.util.find_spec('venv') is not None)))
+          for port in (15555,15556):
+              with socket.socket() as s:
+                  print('PORT_'+str(port)+'_AVAILABLE='+str(int(s.connect_ex(('127.0.0.1',port)) != 0)))
+          r=subprocess.run(['systemctl','is-active','oracle-a1-server.timer'],capture_output=True,text=True)
+          print('CAPACITY_TIMER_ACTIVE='+str(int(r.stdout.strip()=='active')))
+          REMOTE
+          """
+                  r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','ubuntu@'+host,'/bin/bash -s'],input=script,text=True,capture_output=True,timeout=60)
+                  pattern=r'(?:MEM_TOTAL_MIB|MEM_AVAILABLE_MIB|SWAP_TOTAL_MIB|SWAP_FREE_MIB|ROOT_FREE_MIB|CPU_COUNT|VENV_MODULE|PORT_1555[56]_AVAILABLE|CAPACITY_TIMER_ACTIVE)=\d+|LOAD_1M=\d+(?:\.\d+)?|PYTHON=\d+\.\d+\.\d+|ARCH=(?:x86_64|aarch64)'
+                  rows=[line for line in r.stdout.splitlines() if re.fullmatch(pattern,line)]
+                  for line in rows: print(line,flush=True)
+                  print('SSH_EXIT='+str(r.returncode))
+                  if r.returncode or len(rows)!=13: sys.exit(1)
+          except Exception as exc:
+              print('PREFLIGHT_STOPPED',type(exc).__name__,getattr(exc,'status',''))
+              sys.exit(1)
+          PY
