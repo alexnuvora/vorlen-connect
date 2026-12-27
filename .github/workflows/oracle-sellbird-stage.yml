@@ -1,0 +1,60 @@
+name: Stage full Sellbird with isolated draft-only tests
+on:
+  push:
+    branches: [ops/sellbird-capacity-preflight]
+    paths: [.github/workflows/oracle-sellbird-stage.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/ops/sellbird-capacity-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: ethanplusai/sellbird
+          ref: 8c743f1c475f61f7b2c04e50501cf6938a126ed6
+          path: sellbird-upstream
+          persist-credentials: false
+      - run: |
+          test "$(git -C sellbird-upstream rev-parse HEAD)" = "8c743f1c475f61f7b2c04e50501cf6938a126ed6"
+          git -C sellbird-upstream archive --format=tar HEAD > source.tar
+          tar -C ops/sellbird-bridge -cf bridge.tar pyproject.toml vorlen_dot_bridge
+          tar -cf payload.tar source.tar bridge.tar -C ops/sellbird-pilot stage.sh smoke.py
+          python -m pip install --quiet 'oci==2.194.0'
+      - name: Install pinned Sellbird and run bounded isolated dashboard tests
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          python - <<'PY'
+          import importlib, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          try:
+              sys.path.insert(0, 'scripts')
+              stage = importlib.import_module('oracle-a1-server-stage')
+              cfg = stage.a.config()
+              stage.a.free_plan(cfg)
+              host, key = stage.trusted_host(cfg)
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory() as d:
+                  p=Path(d)
+                  (p/'key').write_text(os.environ.pop('VORLEN_WORKER_SSH_PRIVATE_KEY').replace('\r','').strip()+'\n')
+                  (p/'known').write_text(host+' '+key+'\n')
+                  remote = "set -eu; umask 077; D=$(mktemp -d /tmp/sellbird-stage.XXXXXXXX); trap 'rm -rf -- \"$D\"' EXIT; tar -xf - -C \"$D\"; sudo -n /bin/bash \"$D/stage.sh\" \"$D\""
+                  with open('payload.tar','rb') as source:
+                      r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','-o','ServerAliveInterval=10','-o','ServerAliveCountMax=2','ubuntu@'+host,remote],stdin=source,capture_output=True,timeout=720)
+                  pattern=r'(?:[A-Z_]+=\d+|STAGE_STOPPED=[A-Z_]+|SMOKE_FAILED=[A-Za-z]+)'
+                  rows=[line for line in r.stdout.decode(errors='replace').splitlines() if re.fullmatch(pattern,line)]
+                  for line in rows: print(line,flush=True)
+                  print('SSH_EXIT='+str(r.returncode))
+                  if r.returncode or 'SELLBIRD_STAGED_IDLE=1' not in rows: sys.exit(1)
+          except Exception as exc:
+              print('PREFLIGHT_STOPPED',type(exc).__name__,getattr(exc,'status',''))
+              sys.exit(1)
+          PY
