@@ -1,0 +1,49 @@
+name: Inspect Sellbird mailbox readiness
+on:
+  push:
+    branches: [ops/sellbird-capacity-preflight]
+    paths: [.github/workflows/sellbird-mail-preflight.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/ops/sellbird-capacity-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install --quiet 'oci==2.194.0'
+      - name: Read-only mailbox TLS and configuration preflight
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          python - <<'PY'
+          import importlib, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          try:
+              sys.path.insert(0, 'scripts')
+              stage = importlib.import_module('oracle-a1-server-stage')
+              cfg = stage.a.config()
+              stage.a.free_plan(cfg)
+              host, key = stage.trusted_host(cfg)
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory() as d:
+                  p=Path(d)
+                  (p/'key').write_text(os.environ.pop('VORLEN_WORKER_SSH_PRIVATE_KEY').replace('\r','').strip()+'\n')
+                  (p/'known').write_text(host+' '+key+'\n')
+                  remote = 'sudo -n /usr/bin/python3 -'
+                  source = "import pathlib, ssl, smtplib, imaplib, subprocess, socket\nroot=pathlib.Path('/var/lib/vorlen-sellbird-pilot')\nfor p in ('recruitment','digital'):\n    f=root/p/'.env'\n    names=set()\n    if f.exists():\n        for line in f.read_text().splitlines():\n            if '=' in line:\n                k,v=line.split('=',1)\n                if v.strip(): names.add(k.strip())\n    print(f'{p.upper()}_MAIL_CONFIG_PRESENT={int({\"SMTP_HOST\",\"SMTP_USERNAME\",\"SMTP_PASSWORD\"}<=names)}')\n    print(f'{p.upper()}_IMAP_CONFIG_PRESENT={int({\"IMAP_HOST\",\"IMAP_USERNAME\",\"IMAP_PASSWORD\"}<=names)}')\nctx=ssl.create_default_context()\nfor port in (465,587):\n    ok=False\n    try:\n        if port==465:\n            with smtplib.SMTP_SSL(\"smtp.ionos.co.uk\",port,timeout=8,context=ctx) as c:\n                code,_=c.ehlo();ok=code==250 and c.has_extn(\"auth\")\n        else:\n            with smtplib.SMTP(\"smtp.ionos.co.uk\",port,timeout=8) as c:\n                c.ehlo();c.starttls(context=ctx);code,_=c.ehlo();ok=code==250 and c.has_extn(\"auth\")\n    except Exception:pass\n    print(f'SMTP_{port}_TLS_READY={int(ok)}')\nok=False\ntry:\n    with imaplib.IMAP4_SSL(\"imap.ionos.co.uk\",993,ssl_context=ctx,timeout=8) as c:\n        ok=c.state==\"NONAUTH\"\nexcept Exception:pass\nprint(f'IMAP_993_TLS_READY={int(ok)}')\nfor name in ['vorlen-sellbird-recruitment.service','vorlen-sellbird-digital.service','vorlen-sellbird-relay.timer','vorlen-sellbird-private-tunnel.service','oracle-a1-server.timer']:\n    print(name.upper().replace('-','_').replace('.','_')+'_ACTIVE='+str(int(subprocess.run(['systemctl','is-active','--quiet',name]).returncode==0)))\nprint('MAIL_PREFLIGHT_COMPLETE=1')"
+                  r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','-o','ServerAliveInterval=10','-o','ServerAliveCountMax=2','ubuntu@'+host,remote],input=source.encode(),capture_output=True,timeout=90)
+                  pattern=r'(?:[A-Z_]+=\d+|ACCESS_STOPPED=[A-Z_]+)'
+                  rows=[line for line in r.stdout.decode(errors='replace').splitlines() if re.fullmatch(pattern,line)]
+                  for line in rows: print(line,flush=True)
+                  print('SSH_EXIT='+str(r.returncode))
+                  if r.returncode or 'MAIL_PREFLIGHT_COMPLETE=1' not in rows: sys.exit(1)
+          except Exception as exc:
+              print('PREFLIGHT_STOPPED',type(exc).__name__,getattr(exc,'status',''))
+              sys.exit(1)
+          PY
