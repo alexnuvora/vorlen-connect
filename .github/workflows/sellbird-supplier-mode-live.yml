@@ -1,4 +1,4 @@
-name: Enable narrow Sellbird supplier applications
+name: Enable narrow Sellbird supplier applications with safe stage diagnostics
 on:
   push:
     branches: [ops/sellbird-capacity-preflight]
@@ -42,7 +42,7 @@ jobs:
                   remote = "set -eu; umask 077; D=$(mktemp -d /tmp/sellbird-supplier.XXXXXXXX); trap 'rm -rf -- \"$D\"' EXIT; tar -xf - -C \"$D\"; sudo -n /bin/bash \"$D/deploy-supplier.sh\" \"$D\""
                   with open('payload.tar','rb') as source:
                       r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','-o','ServerAliveInterval=10','-o','ServerAliveCountMax=2','ubuntu@'+host,remote],stdin=source,capture_output=True,timeout=720)
-                  pattern=r'(?:[A-Z][A-Z0-9_]+=\d+|SUPPLIER_STOPPED=[A-Z_]+)'
+                  pattern=r'(?:[A-Z][A-Z0-9_]+=\d+|SUPPLIER_(?:STOPPED|FAILED_STAGE)=[A-Z_]+)'
                   rows=[line for line in r.stdout.decode(errors='replace').splitlines() if re.fullmatch(pattern,line)]
                   for line in rows: print(line,flush=True)
                   print('SSH_EXIT='+str(r.returncode))
