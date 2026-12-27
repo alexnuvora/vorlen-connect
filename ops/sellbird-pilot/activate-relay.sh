@@ -23,7 +23,7 @@ if ! python3 - <<'PY'
 import urllib.request, urllib.error
 url='https://sellbird-relay.vorlen-tools.workers.dev/poll'
 try:
-    urllib.request.urlopen(urllib.request.Request(url, data=b'{}', method='POST', headers={'Content-Type':'application/json'}),timeout=12)
+    urllib.request.urlopen(urllib.request.Request(url, data=b'{}', method='POST', headers={'Content-Type':'application/json','User-Agent':'Vorlen-Sellbird-Relay/0.5 (+https://vorlen.co.uk)'}),timeout=12)
 except urllib.error.HTTPError as e:
     if e.code!=401: raise SystemExit(1)
     print('UNAUTHORIZED_RELAY_REJECTED=1')
@@ -33,6 +33,11 @@ else:
     raise SystemExit(1)
 PY
 then echo LIVE_STOPPED=RELAY_AUTH_CHECK; exit 1; fi
+# Verify server's own signed connection on the empty relay before activation.
+if ! runuser -u "$ACCOUNT" -- /usr/bin/env -i HOME="$ROOT" PATH=/usr/bin:/bin /usr/bin/python3 - < "$D/relay.py"; then
+  echo LIVE_STOPPED=SIGNED_RELAY_PREFLIGHT; exit 1
+fi
+echo SIGNED_RELAY_PREFLIGHT_OK=1
 test ! -e /usr/local/libexec/vorlen-sellbird-relay.py
 test ! -e /etc/systemd/system/vorlen-sellbird-relay.service
 test ! -e /etc/systemd/system/vorlen-sellbird-relay.timer
