@@ -1,0 +1,86 @@
+name: Prepare secure native dashboard tunnel
+on:
+  push:
+    branches: [ops/sellbird-capacity-preflight]
+    paths: [.github/workflows/sellbird-private-tunnel-preflight.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/ops/sellbird-capacity-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install --quiet 'oci==2.194.0'
+      - name: Check private route, capacity and create protected server encryption key
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          python - <<'PY'
+          import importlib, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          try:
+              sys.path.insert(0, 'scripts')
+              stage = importlib.import_module('oracle-a1-server-stage')
+              cfg = stage.a.config()
+              stage.a.free_plan(cfg)
+              host, key = stage.trusted_host(cfg)
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory() as d:
+                  p=Path(d)
+                  (p/'key').write_text(os.environ.pop('VORLEN_WORKER_SSH_PRIVATE_KEY').replace('\r','').strip()+'\n')
+                  (p/'known').write_text(host+' '+key+'\n')
+                  script = """set -eu
+          sudo -n python3 - <<'REMOTE'
+          import pathlib,subprocess,os,ipaddress,json,re,shutil,base64
+          def run(*args):return subprocess.check_output(args,text=True)
+          target=ipaddress.ip_address('10.231.241.51')
+          routes=json.loads(run('/usr/sbin/ip','-j','route','show','table','all'))
+          conflict=False
+          for route in routes:
+              dst=route.get('dst','default')
+              if dst=='default': continue
+              try:
+                  if target in ipaddress.ip_network(dst,strict=False):conflict=True
+              except ValueError:pass
+          print('PRIVATE_ALIAS_CONFLICT='+str(int(conflict)))
+          mem=int(next(x.split()[1] for x in open('/proc/meminfo') if x.startswith('MemAvailable:')))//1024
+          print('AVAILABLE_MIB='+str(mem))
+          print('CAPACITY_TIMER_ACTIVE='+str(int(subprocess.run(['systemctl','is-active','--quiet','oracle-a1-server.timer']).returncode==0)))
+          print('SELLBIRD_BOTH_ACTIVE='+str(int(all(subprocess.run(['systemctl','is-active','--quiet',f'vorlen-sellbird-{p}.service']).returncode==0 for p in ('recruitment','digital')))))
+          binary=shutil.which('cloudflared')
+          print('CLOUDFLARED_PRESENT='+str(int(bool(binary))))
+          if binary:
+              r=subprocess.run([binary,'--version'],capture_output=True,text=True)
+              m=re.search(r'version ([0-9.]+)',r.stdout+r.stderr)
+              if m: print('CLOUDFLARED_VERSION='+m.group(1))
+          if conflict or mem<350:raise SystemExit(1)
+          root=pathlib.Path('/var/lib/vorlen-sellbird-access')
+          root.mkdir(mode=0o700,exist_ok=True)
+          if root.is_symlink() or root.stat().st_uid!=0:raise SystemExit(2)
+          os.chmod(root,0o700)
+          key=root/'tunnel-envelope.pem'
+          if key.is_symlink():raise SystemExit(3)
+          if not key.exists():
+              os.umask(0o077)
+              subprocess.run(['openssl','genpkey','-algorithm','RSA','-pkeyopt','rsa_keygen_bits:4096','-out',str(key)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,check=True,timeout=30)
+          os.chmod(key,0o600)
+          pub=subprocess.check_output(['openssl','pkey','-in',str(key),'-pubout','-outform','DER'])
+          print('TUNNEL_ENVELOPE_PUBLIC='+base64.b64encode(pub).decode())
+          REMOTE
+          """
+                  r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','ubuntu@'+host,'/bin/bash -s'],input=script,text=True,capture_output=True,timeout=60)
+                  pattern=r'(?:[A-Z_]+=\d+|CLOUDFLARED_VERSION=[0-9.]+|TUNNEL_ENVELOPE_PUBLIC=[A-Za-z0-9+/=]{500,900})'
+                  rows=[line for line in r.stdout.splitlines() if re.fullmatch(pattern,line)]
+                  for line in rows: print(line,flush=True)
+                  print('SSH_EXIT='+str(r.returncode))
+                  if r.returncode or len(rows)<6: sys.exit(1)
+          except Exception as exc:
+              print('PREFLIGHT_STOPPED',type(exc).__name__,getattr(exc,'status',''))
+              sys.exit(1)
+          PY
