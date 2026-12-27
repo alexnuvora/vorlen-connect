@@ -22,7 +22,7 @@ def signed_request(path,data):
         f.write(message);f.flush()
         result=subprocess.run(['/usr/bin/openssl','pkeyutl','-sign','-rawin','-inkey',str(ROOT/'relay-signing.pem'),'-in',f.name],capture_output=True,check=True,timeout=8)
     sig=base64.b64encode(result.stdout).decode()
-    return fetch_json(URL+path,'POST',{'Content-Type':'application/json','X-SB-TS':ts,'X-SB-Nonce':nonce,'X-SB-Signature':sig},body)
+    return fetch_json(URL+path,'POST',{'Content-Type':'application/json','User-Agent':'Vorlen-Sellbird-Relay/0.5 (+https://vorlen.co.uk)','X-SB-TS':ts,'X-SB-Nonce':nonce,'X-SB-Signature':sig},body)
 
 def local_operation(job):
     workspace=job.get('workspace');operation=job.get('operation')
