@@ -1,4 +1,4 @@
-name: Diagnose underlying digital approval database
+name: Verify already deployed supplier mode
 on:
   push:
     branches: [ops/sellbird-capacity-preflight]
@@ -16,7 +16,7 @@ jobs:
           persist-credentials: false
       - run: |
           bash -n ops/sellbird-pilot/supplier-mode/diagnose.sh
-          tar -cf payload.tar -C ops/sellbird-pilot/supplier-mode diagnose.sh
+          tar -cf payload.tar -C ops/sellbird-pilot/supplier-mode diagnose.sh mailbridge.py mail-worker.py
           python -m pip install --quiet 'oci==2.194.0'
       - name: Check restored services, narrow test and database permissions
         env:
