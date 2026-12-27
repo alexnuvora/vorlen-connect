@@ -1,0 +1,138 @@
+name: Reversibly retire ChannelDesk workload
+on:
+  push:
+    branches: [ops/sellbird-capacity-preflight]
+    paths: [.github/workflows/channeldesk-retire-once.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'alexnuvora/vorlen-connect' && github.ref == 'refs/heads/ops/sellbird-capacity-preflight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python -m pip install --quiet 'oci==2.194.0'
+      - name: Stop only dedicated ChannelDesk units; preserve files
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          python - <<'PY'
+          import importlib, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          try:
+              sys.path.insert(0, 'scripts')
+              stage = importlib.import_module('oracle-a1-server-stage')
+              cfg = stage.a.config()
+              stage.a.free_plan(cfg)
+              host, key = stage.trusted_host(cfg)
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory() as d:
+                  p=Path(d)
+                  (p/'key').write_text(os.environ.pop('VORLEN_WORKER_SSH_PRIVATE_KEY').replace('\r','').strip()+'\n')
+                  (p/'known').write_text(host+' '+key+'\n')
+                  script = """set -eu
+          sudo -n python3 - <<'REMOTE'
+          import pathlib, re, subprocess, time, sys
+          def ctl(*args):
+              return subprocess.run(['systemctl',*args],capture_output=True,text=True,timeout=60)
+          def check(*args):
+              r=ctl(*args)
+              if r.returncode: raise RuntimeError('SYSTEMCTL_FAILED')
+              return r.stdout.strip()
+          def active(unit):
+              return ctl('is-active', unit).stdout.strip()=='active'
+          def available():
+              return int(next(x.split()[1] for x in open('/proc/meminfo') if x.startswith('MemAvailable:')))//1024
+          def swap():
+              d={x.split(':')[0]:int(x.split()[1]) for x in open('/proc/meminfo') if x.startswith(('SwapTotal:', 'SwapFree:'))}
+              return (d['SwapTotal']-d['SwapFree'])//1024
+          def groups():
+              result=[]
+              for d in pathlib.Path('/proc').iterdir():
+                  if not d.name.isdigit(): continue
+                  try:
+                      cg=(d/'cgroup').read_text().lower()
+                      if 'channeldesk' not in cg: continue
+                      result.append(cg)
+                  except (OSError,ValueError): pass
+              return result
+          def matches(name):
+              return re.fullmatch(r'channeldesk(?:[-_][a-z0-9][a-z0-9_-]{0,60})?\\.(?:service|timer|socket|path)',name) is not None
+          def main():
+              if not active('oracle-a1-server.timer'): raise RuntimeError('CAPACITY_MONITOR_NOT_ACTIVE')
+              print('BEFORE_AVAILABLE_MIB='+str(available()))
+              print('BEFORE_SWAP_USED_MIB='+str(swap()))
+              observed=groups()
+              if any('/user.slice/' in cg for cg in observed): raise RuntimeError('USER_SCOPE_REQUIRES_SEPARATE_INSPECTION')
+              names=set()
+              for args in [('list-units','--all','--plain','--no-legend','--no-pager'),('list-unit-files','--no-legend','--no-pager')]:
+                  for line in check(*args).splitlines():
+                      parts=line.split()
+                      if parts and matches(parts[0]): names.add(parts[0])
+              for cg in observed:
+                  found={segment for segment in cg.split('/') if matches(segment.strip())}
+                  if not found or not found.issubset(names): raise RuntimeError('UNRECOGNIZED_CHANNELDESK_PROCESS')
+              if not names: raise RuntimeError('NO_DEDICATED_CHANNELDESK_UNITS')
+              # Validate all targets before making changes. Never stop unrelated
+              # units or PID groups, and preserve files/data.
+              for name in sorted(names):
+                  ident=check('show','-p','Id','--value',name)
+                  if not matches(ident) or ident!=name: raise RuntimeError('UNEXPECTED_UNIT_ALIAS')
+                  for prop in ('RequiredBy','BoundBy','ConsistsOf','TriggeredBy'):
+                      dependents=check('show','-p',prop,'--value',name).split()
+                      if any(not matches(dep) and active(dep) for dep in dependents):
+                          raise RuntimeError('ACTIVE_NON_CHANNELDESK_DEPENDENCY')
+              states={}
+              for name in sorted(names):
+                  state=ctl('is-enabled',name).stdout.strip()
+                  if state not in ('enabled','enabled-runtime','disabled','static','indirect','masked','masked-runtime','generated','transient','linked','linked-runtime'):
+                      raise RuntimeError('UNEXPECTED_UNIT_ENABLE_STATE')
+                  states[name]=(state,active(name))
+                  print('UNIT='+name+' STATE='+state+' ACTIVE='+str(int(states[name][1])))
+              # Stop trigger units first; disable boot activation only for explicitly enabled units.
+              order=sorted(names,key=lambda x:(x.endswith('.service'),x))
+              changed=[]
+              try:
+                  for name in order:
+                      changed.append(name)
+                      if states[name][0]=='enabled': check('disable',name)
+                      if states[name][0]=='enabled-runtime': check('disable','--runtime',name)
+                      if active(name): check('stop',name)
+                  time.sleep(5)
+                  if any(active(n) for n in names) or groups(): raise RuntimeError('CHANNELDESK_REMAINS_RUNNING')
+                  if not active('oracle-a1-server.timer'): raise RuntimeError('MONITOR_NOT_ACTIVE_AFTER_STOP')
+              except Exception:
+                  # Best-effort recovery of exact prior enable/running state.
+                  for name in reversed(changed):
+                      state,was_active=states[name]
+                      if state=='enabled': ctl('enable',name)
+                      elif state=='enabled-runtime': ctl('enable','--runtime',name)
+                      if was_active: ctl('start',name)
+                  raise
+              print('AFTER_AVAILABLE_MIB='+str(available()))
+              print('AFTER_SWAP_USED_MIB='+str(swap()))
+              print('CAPACITY_TIMER_ACTIVE=1')
+              print('CHANNELDESK_PROCESSES=0')
+              print('CHANNELDESK_RETIRED=1')
+          try: main()
+          except Exception as exc:
+              msg=str(exc)
+              print('REMOTE_STOPPED='+msg if re.fullmatch(r'[A-Z_]+',msg) else 'REMOTE_STOPPED=UNEXPECTED_ERROR')
+              sys.exit(1)
+          REMOTE
+          """
+                  r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','ubuntu@'+host,'/bin/bash -s'],input=script,text=True,capture_output=True,timeout=60)
+                  pattern=r'(?:[A-Z_]+=\d+|UNIT=channeldesk[a-z0-9_.-]* STATE=[a-z-]+ ACTIVE=[01]|REMOTE_STOPPED=[A-Z_]+)'
+                  rows=[line for line in r.stdout.splitlines() if re.fullmatch(pattern,line)]
+                  for line in rows: print(line,flush=True)
+                  print('SSH_EXIT='+str(r.returncode))
+                  if r.returncode or 'CHANNELDESK_RETIRED=1' not in rows: sys.exit(1)
+          except Exception as exc:
+              print('PREFLIGHT_STOPPED',type(exc).__name__,getattr(exc,'status',''))
+              sys.exit(1)
+          PY
