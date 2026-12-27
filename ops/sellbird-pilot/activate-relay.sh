@@ -18,6 +18,21 @@ for profile in recruitment digital; do
  test ! -e "/etc/systemd/system/vorlen-sellbird-$profile.service"
 done
 test -s "$ROOT/relay-signing.pem"
+# Actual remote unauthorized request must be rejected before services start.
+if ! python3 - <<'PY'
+import urllib.request, urllib.error
+url='https://sellbird-relay.vorlen-tools.workers.dev/poll'
+try:
+    urllib.request.urlopen(urllib.request.Request(url, data=b'{}', method='POST', headers={'Content-Type':'application/json'}),timeout=12)
+except urllib.error.HTTPError as e:
+    if e.code!=401: raise SystemExit(1)
+    print('UNAUTHORIZED_RELAY_REJECTED=1')
+except Exception:
+    raise SystemExit(1)
+else:
+    raise SystemExit(1)
+PY
+then echo LIVE_STOPPED=RELAY_AUTH_CHECK; exit 1; fi
 test ! -e /usr/local/libexec/vorlen-sellbird-relay.py
 test ! -e /etc/systemd/system/vorlen-sellbird-relay.service
 test ! -e /etc/systemd/system/vorlen-sellbird-relay.timer
