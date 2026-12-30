@@ -1,0 +1,69 @@
+name: Inspect halted Oracle monitor and inventory
+on:
+  push:
+    branches: [ops/sellbird-capacity-preflight]
+    paths: ['.github/workflows/oracle-a1-readonly-reconcile-dec30.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: python -m pip install --quiet 'oci==2.194.0'
+      - name: Read-only inventory and state classification
+        env:
+          VORLEN_OCI_CONFIG: ${{ secrets.VORLEN_OCI_CONFIG }}
+          VORLEN_OCI_API_PRIVATE_KEY: ${{ secrets.VORLEN_OCI_API_PRIVATE_KEY }}
+          VORLEN_WORKER_SSH_PRIVATE_KEY: ${{ secrets.VORLEN_WORKER_SSH_PRIVATE_KEY }}
+        run: |
+          python - <<'PY'
+          import importlib, os, sys, tempfile, subprocess, re, oci
+          from pathlib import Path
+          sys.path.insert(0,'scripts')
+          stage=importlib.import_module('oracle-a1-server-stage')
+          a=stage.a
+          cfg=a.config()
+          try:
+              a.free_plan(cfg)
+              instances, storage, ads = a.inventory(cfg,a.client(oci.identity.IdentityClient,cfg))
+              targets=[(r,i) for r,i in instances if a.match_request(i) or i.display_name==a.NAME]
+              print("TARGET_COUNT="+str(len(targets)),flush=True)
+              print("ACTIVE_A1_COUNT="+str(sum(i.shape==a.SHAPE and i.lifecycle_state!="TERMINATED" for _,i in instances)),flush=True)
+              print("STORAGE_GB="+str(storage),flush=True)
+              for region,i in targets:
+                  s=i.shape_config
+                  print("TARGET_STATE="+str(i.lifecycle_state),flush=True)
+                  print("TARGET_MATCH="+str(int(region==a.REGION and a.match_request(i) and i.display_name==a.NAME and i.shape==a.SHAPE and s is not None and s.ocpus==a.CPU and s.memory_in_gbs==a.RAM)),flush=True)
+                  print("TARGET_APPROVED_AD="+str(int(any(i.availability_domain.endswith("-"+d) for d in a.DOMAINS))),flush=True)
+              print("INVENTORY_READ_OK=1",flush=True)
+          except Exception as e:
+              print("INVENTORY_READ_FAILED="+type(e).__name__,flush=True)
+              if isinstance(e,oci.exceptions.ServiceError): print("INVENTORY_HTTP_STATUS="+str(e.status),flush=True)
+          try:
+              host,key=stage.trusted_host(cfg)
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory() as d:
+                  p=Path(d)
+                  (p/'key').write_text(os.environ['VORLEN_WORKER_SSH_PRIVATE_KEY'].replace('\r','').strip()+'\n')
+                  (p/'known').write_text(host+' '+key+'\n')
+                  script="""python3 - <<'STATE'
+          import json,re
+          from pathlib import Path
+          obj=json.loads(Path('/var/lib/oracle-a1-server/state.json').read_text())
+          for k in ('phase','previous_phase','error_type'):
+              value=obj.get(k,'unknown')
+              if isinstance(value,str) and re.fullmatch(r'[A-Za-z_]{1,64}',value):
+                  print(k.upper()+'='+value)
+          print('RECEIPT_PRESENT='+str(int(bool(obj.get('receipt')))))
+          print('HALT_PRESENT='+str(int(Path('/var/lib/oracle-a1-server/halt').is_file())))
+          STATE
+          """
+                  r=subprocess.run(['ssh','-i',str(p/'key'),'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile='+str(p/'known'),'-o','GlobalKnownHostsFile=/dev/null','-o','ConnectTimeout=20','ubuntu@'+host,'sudo -n /bin/bash -s'],input=script,text=True,capture_output=True,timeout=90)
+                  for line in r.stdout.splitlines():
+                      if re.fullmatch(r'(PHASE|PREVIOUS_PHASE|ERROR_TYPE)=[A-Za-z_]{1,64}|(RECEIPT_PRESENT|HALT_PRESENT)=[01]',line): print(line,flush=True)
+                  print('STATE_READ_OK='+str(int(r.returncode==0)),flush=True)
+          except Exception as e:
+              print("STATE_READ_FAILED="+type(e).__name__,flush=True)
+          PY
